@@ -19,7 +19,7 @@ afterEach(async () => {
 
 /** A raw stateless tools/list request, exactly what an external MCP client posts to the port. */
 async function listTools(conn: { url: string }): Promise<Array<{ name: string }>> {
-  const res = await fetch(conn.url, {
+  const res = await fetch(conn.url + '/all', {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -36,7 +36,7 @@ async function listTools(conn: { url: string }): Promise<Array<{ name: string }>
 
 it('the served MCP surface carries the board family and keeps the deck tools', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'origami-board-tools-'));
-  const author = createAuthorSession(() => {}, { configPath: path.join(tmp, 'live.json'), port: 0 });
+  const author = createAuthorSession({ configPath: path.join(tmp, 'live.json'), port: 0 });
   const info = await author.arm();
   cleanup = async () => {
     await author.disarm();

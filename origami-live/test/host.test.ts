@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
+import { createServer as createNetServer } from 'node:net';
 import { mkdtemp, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -46,6 +47,25 @@ describe('Origami Live host — session', () => {
     };
     await handleMessage(session, { cmd: 'stop' });
     await expect(fetch(served.url + 'd.origami.html')).rejects.toThrow(); // nothing listening anymore
+  });
+
+  it('a failed start leaves no temp folder behind', async () => {
+    const liveDirs = async (): Promise<string[]> => (await readdir(tmpdir())).filter((n) => n.startsWith('origami-live-'));
+    const before = await liveDirs();
+    const squatters: Array<ReturnType<typeof createNetServer>> = [];
+    for (let p = 8787; p < 8808; p++) {
+      const s = createNetServer();
+      await new Promise<void>((resolve) => {
+        s.once('error', () => resolve());
+        s.listen(p, '127.0.0.1', () => resolve());
+      });
+      squatters.push(s);
+    }
+    session = createLiveSession();
+    await expect(handleMessage(session, { cmd: 'serve', name: 'd.origami.html', html: DECK })).rejects.toThrow();
+    const after = await liveDirs();
+    expect(after.filter((n) => !before.includes(n))).toEqual([]);
+    for (const s of squatters) await new Promise<void>((r) => s.close(() => r()));
   });
 
   // OPT-IN: shareLan binds 0.0.0.0 (the network), which pops the Windows Firewall

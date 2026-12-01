@@ -80,4 +80,9 @@ execSync(`npx --yes postject "${exe}" NODE_SEA_BLOB "${blob}" --sentinel-fuse ${
   cwd: here,
   stdio: 'inherit',
 });
+/* The release script also writes the digest asset the self-updater verifies. Name it after the
+   exe so the GitHub asset list carries `OrigamiLive.exe` and `OrigamiLive.exe.sha256` together. */
+const digest = createHash('sha256').update(readFileSync(exe)).digest('hex');
+writeFileSync(`${exe}.sha256`, `${digest}  OrigamiLive.exe\n`, 'utf8');
 console.log('Origami Live exe built -> ' + exe);
+console.log('SHA-256 -> ' + `${exe}.sha256`);

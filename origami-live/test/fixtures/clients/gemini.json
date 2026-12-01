@@ -1,0 +1,14 @@
+{
+  "theme": "Default",
+  "mcpServers": {
+    "nodeServer": {
+      "command": "node",
+      "args": ["dist/server.js", "--verbose"],
+      "cwd": "./mcp-servers/node",
+      "trust": true
+    }
+  },
+  "mcp": {
+    "allowed": ["nodeServer"]
+  }
+}

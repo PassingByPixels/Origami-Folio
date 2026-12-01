@@ -6,7 +6,7 @@
 // Two launches: the first unpacks sharp, the second must reuse the unpacked copy.
 // Run: npm -w origami-serve run build:exe && npm -w origami-serve run test:exe
 import { spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,10 +18,18 @@ assert.ok(existsSync(exeSrc), 'build the exe first: npm -w origami-serve run bui
 const tmp = mkdtempSync(path.join(tmpdir(), 'origami-exe-sharp-'));
 const exe = path.join(tmp, 'OrigamiLive-test.exe');
 copyFileSync(exeSrc, exe);
+// A SELF-CONSISTENT throwaway Windows profile. t-emz3ha added a headless browser to the
+// helper; Chrome hangs before it answers CDP when USERPROFILE and LOCALAPPDATA disagree (a
+// redirected USERPROFILE with the real LOCALAPPDATA). The isolation is unchanged: everything
+// the helper and the browser write stays under tmp/home.
+const home = path.join(tmp, 'home');
+const localDir = path.join(home, 'AppData', 'Local');
+const roamingDir = path.join(home, 'AppData', 'Roaming');
+for (const d of [localDir, roamingDir]) mkdirSync(d, { recursive: true });
 
 function launch() {
   const child = spawn(exe, ['chrome-extension://testextensionid/'], {
-    env: { ...process.env, USERPROFILE: path.join(tmp, 'home'), LOCALAPPDATA: path.join(tmp, 'local'), ORIGAMI_LIVE_PORT: '0' },
+    env: { ...process.env, USERPROFILE: home, LOCALAPPDATA: localDir, APPDATA: roamingDir, ORIGAMI_LIVE_PORT: '0' },
     cwd: tmp, // never a folder with node_modules above it: the exe must not find a dev sharp
     stdio: ['pipe', 'pipe', 'inherit'],
   });
@@ -66,7 +74,7 @@ async function callJson(url, name, args) {
   });
   const body = await res.json();
   assert.equal(res.status, 200, JSON.stringify(body));
-  return { isError: body.result.isError === true, data: JSON.parse(body.result.content[0].text) };
+  return { isError: body.result.isError === true, data: JSON.parse(body.result.content[0].text), content: body.result.content };
 }
 
 // A 4000x3000 photo-like JPEG (noise defeats any trivial size win).
@@ -77,13 +85,33 @@ const src = await sharp(Buffer.alloc(400 * 300 * 3).map(() => Math.floor(Math.ra
 
 async function round(label) {
   const { child, send } = launch();
+  let port = 0;
   try {
-    const arm = await send({ cmd: 'arm' });
-    assert.equal(arm.ok, true, JSON.stringify(arm));
-    console.log(`${label}: armed ${arm.url} (helper ${arm.version})`);
-    const deck = (await callJson(arm.url, 'create_deck', { title: 'Exe sharp' })).data.created;
+    // the new launcher answers `ensure` with the service port + token and exits; `arm` is the
+    // retired command that now only tells an old extension to update.
+    const ensure = await send({ cmd: 'ensure' });
+    assert.equal(ensure.ok, true, JSON.stringify(ensure));
+    port = ensure.port;
+    const url = `http://127.0.0.1:${port}/mcp`;
+    console.log(`${label}: service on ${url} (helper ${ensure.version})`);
+    const deck = (await callJson(url, 'create_deck', { title: 'Exe sharp' })).data.created;
+    // t-emz3ha: the packaged helper must MEASURE and RENDER with no Playwright in it. The CDP
+    // renderer uses the installed Chrome or Edge, so the report is real inside the exe too.
+    const saved = await callJson(url, 'save_deck', { deck });
+    assert.equal(saved.isError, false, JSON.stringify(saved.data));
+    const layout = saved.data.layout;
+    assert.notEqual(layout.status, 'unavailable', `layout report unavailable in the exe: ${layout.reason ?? ''}`);
+    assert.equal(layout.status, 'measured');
+    const foldId = layout.folds[0].foldId;
+    const shot = await callJson(url, 'render_fold', { deck, chunkId: foldId });
+    assert.equal(shot.isError, false, JSON.stringify(shot.data));
+    // t-4kj0wj: the picture is cropped to the fold's box and is a JPEG by default, so the width is
+    // the fold's width inside the 1280 px window, not the window's.
+    assert.ok(shot.data.width > 1000 && shot.data.width <= 1280, `render_fold width ${shot.data.width}`);
+    assert.ok(shot.content.some((c) => c.type === 'image' && c.mimeType === 'image/jpeg'), 'render_fold returned no JPEG image');
+    console.log(`${label}: save_deck measured ${layout.folds.length} fold(s) in the exe; render_fold ${shot.data.width}x${shot.data.height} ${shot.data.bytes} B`);
     const t0 = Date.now();
-    const added = await callJson(arm.url, 'add_asset', { deck, dataBase64: src.toString('base64'), mime: 'image/jpeg', name: 'photo' });
+    const added = await callJson(url, 'add_asset', { deck, dataBase64: src.toString('base64'), mime: 'image/jpeg', name: 'photo' });
     const ms = Date.now() - t0;
     assert.equal(added.isError, false, JSON.stringify(added.data));
     const html = readFileSync(deck, 'utf8');
@@ -98,21 +126,44 @@ async function round(label) {
     console.log(`${label}: add_asset ${ms} ms, source 4000x3000 ${src.length} B -> stored ${meta.width}x${meta.height} ${meta.format} ${stored.length} B`);
   } finally {
     child.kill();
+    // the service is detached: stop it and wait for the PROCESS to go (its sharp DLLs lock the
+    // temp folder), so the next round starts fresh and the final rmSync succeeds
+    if (port) {
+      const pid = await fetch(`http://127.0.0.1:${port}/health`)
+        .then((r) => r.json())
+        .then((h) => h.pid, () => null);
+      await fetch(`http://127.0.0.1:${port}/stop`, { method: 'POST' }).catch(() => {});
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        const alive = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.ok, () => false);
+        let pidAlive = false;
+        if (pid) {
+          try {
+            process.kill(pid, 0);
+            pidAlive = true;
+          } catch {
+            pidAlive = false;
+          }
+        }
+        if (!alive && !pidAlive) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
   }
 }
 
 try {
   await round('launch 1');
-  const unpacked = readdirSync(path.join(tmp, 'local', 'OrigamiLive'));
+  const unpacked = readdirSync(path.join(localDir, 'OrigamiLive'));
   assert.equal(unpacked.length, 1, `one unpacked sharp folder, got ${unpacked}`);
-  const marker = path.join(tmp, 'local', 'OrigamiLive', unpacked[0], '.complete');
+  const marker = path.join(localDir, 'OrigamiLive', unpacked[0], '.complete');
   const firstMtime = statSync(marker).mtimeMs;
   console.log(`unpacked to %LOCALAPPDATA%\\OrigamiLive\\${unpacked[0]}`);
   await round('launch 2');
   assert.equal(statSync(marker).mtimeMs, firstMtime, 'second launch must reuse the unpacked copy');
-  assert.deepEqual(readdirSync(path.join(tmp, 'local', 'OrigamiLive')), unpacked, 'no extra folders');
+  assert.deepEqual(readdirSync(path.join(localDir, 'OrigamiLive')), unpacked, 'no extra folders');
   console.log('PASS exe-sharp e2e');
 } finally {
   await new Promise((r) => setTimeout(r, 500)); // let the killed exe release its file locks
-  rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 }

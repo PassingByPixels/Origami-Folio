@@ -9,7 +9,8 @@ OrigamiLive runs a tiny web server on **`127.0.0.1`** (your machine only) so a
 single `.origami.html` deck behaves like a real web page — letting embedded video
 and dashboards play, big local videos stream smoothly, and (opt-in) a **view-only**
 QR share to devices on your own Wi-Fi. It uploads nothing, needs no account, and
-serves a temporary, read-only copy of the open deck.
+Go Live is read-only: a saved deck is served from its own folder (the deck and the
+media files beside it only), an unsaved deck from a temporary copy.
 
 It also hosts the **local MCP endpoint** the Studio's AI connection uses (an AI
 coding tool builds the deck you have open). A browser extension cannot open a
@@ -18,6 +19,22 @@ binds loopback and refuses any request that carries a browser `Origin` or a
 non-loopback `Host` (the drive-by and DNS-rebinding walls). It does **not** protect
 against another local process — anything already running on your machine can reach
 it. That is a deliberate, stated trade.
+
+Since 0.3.0 the MCP endpoint belongs to one **Origami Live service** per user. The
+service keeps running after the browser closes, and stops after 30 minutes with no
+browser link and no MCP request, or on `OrigamiLive stop`.
+
+Since 0.3.1 **no step asks you to allow an agent**. With Origami Live on, an MCP
+client that you configured can write to a deck open in a tab, open and change any
+Origami deck file (`.origami.html`) on the machine, and read any image file it
+names. Origami Live off and Pause stop every write.
+
+The helper makes **one kind of outbound request**: at start and once every 24 hours
+it asks GitHub for the latest release of this repository, with a generic
+`User-Agent: origami-live` and no personal data. It downloads a new version only
+when you click Update, and checks the file against the release's `.sha256` asset
+before it replaces itself. `{ "updateCheck": false }` in
+`~/.origami/live/config.json` turns the check off.
 
 ## Source-available (proprietary)
 
@@ -36,10 +53,28 @@ read the source — not from blind faith.
   and the LAN-share mode is gated behind a random per-session key
   (`randomBytes(16)`), so a port opened on your network reveals nothing without
   the key from the QR.
-- **`src/host.ts`** — the native-messaging host the browser extension talks to;
-  it's what receives a deck and starts/stops the server, and (when the AI
-  connection is armed) opens the loopback MCP port behind the Origin/Host guard
-  described above. The MCP server itself is `origami-mcp`.
+- **`src/host.ts`** — the entry point of the exe: the native-messaging host the
+  browser extension talks to, and the `service`, `mcp`, `stop`, `status`,
+  `uninstall` and `self-replace` modes.
+- **`src/service.ts`** — the Origami Live service: the loopback MCP port behind
+  the Origin/Host guard described above, the workspace, and the link to the
+  browser. `src/launcher.ts` starts it. The MCP server itself is `origami-mcp`.
+- **`src/author.ts`** — the authoring session: what `open_deck` and `add_asset`
+  may reach, and the task scope.
+- **`src/link.ts`** — the loopback WebSocket between the service and the
+  extension (no third-party WebSocket package).
+- **`src/update.ts`** — the release check and the self-update: the one outbound
+  request, the checksum check, and how the file is replaced.
+- **`src/install.ts`** — where the helper installs itself
+  (`%LOCALAPPDATA%\Origami\Live\`) and which browser registry keys it writes.
+  `src/manifest.ts` holds the extension ids it accepts.
+- **`src/clients.ts`** — the "Connect an agent" screen: the helper edits an AI
+  client's own config file only when you click Add, changes only the `origami`
+  entry, and keeps a backup that Undo restores.
+- **`src/grants.ts` / `src/workspace.ts` / `src/paths.ts`** — the state the
+  helper keeps under `~/.origami/live`.
+- **`src/stdio-shim.ts`** — `OrigamiLive mcp`, for a client that can only start a
+  command.
 - **`src/cli.ts`** — the command-line entry point.
 - **`src/welcome-html.ts`** — the post-install welcome page (no network, no
   tracking).
@@ -48,14 +83,17 @@ read the source — not from blind faith.
 - **`build.mjs` / `build-exe.mjs` / `sea-config.json`** — how `OrigamiLive.exe`
   is produced (a Node Single-Executable Application), so the released binary can
   be traced back to this source.
-- **`test/`** — the test suite (LAN-address selection, the server, the host).
+- **`test/`** — the test suite (LAN-address selection, the server, the host, the
+  service, install, self-update, the client config writers).
 
 ## What it does NOT do
 
-- No telemetry, no analytics, no accounts, no uploads — read `src/server.ts` and
-  `src/host.ts` to confirm.
-- It doesn't serve your folders — only a temporary copy of the deck you chose to
-  go live with.
+- No telemetry, no analytics, no accounts, no uploads — read `src/server.ts`,
+  `src/service.ts` and `src/update.ts` to confirm. The release check described
+  above is the only outbound request.
+- Go Live doesn't serve the rest of your files — only the deck you chose to go
+  live with and the media files (video and images) in its folder; any other path
+  answers 404.
 - LAN sharing is opt-in, per-session, key-gated, and **view-only** by
   construction (the server has no endpoint that writes).
 

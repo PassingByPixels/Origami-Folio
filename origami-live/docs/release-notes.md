@@ -6,6 +6,16 @@ Paste this into the GitHub Release that ships `OrigamiLive.exe`. Fill every
 
 ---
 
+## v0.3.1 — what's new
+This is the first public release since v0.2.8. It also carries the work of 0.3.0, which was not published on its own.
+- **No Allow step for agents** — with Origami Live on, a configured MCP client acts at once: the first write to a deck open in a tab lands, `open_deck` opens a file anywhere on the machine, and `add_asset` reads any image path it is given. The consent bar, the badge `!` and the Access list are gone. The cost: a configured agent can open and change any Origami deck file (`.origami.html`) and read any image file it names, without a click. Origami Live off and Pause still stop every write.
+- **Requires** — Origami Folio 0.6.18 needs Origami Live 0.3.1. An older helper shows the update nudge.
+
+## v0.3.0 — what's new (not published on its own; carried by v0.3.1)
+- **A persistent Origami Live service** — one local service per user owns the MCP port `http://127.0.0.1:8765/mcp`, with a WebSocket link to the browser. It survives a browser close and an agent restart, and it stops after 30 minutes with no link and no MCP request, or on `OrigamiLive stop`. No dropped port, no 1 MB limit on a deck, and a stable workspace.
+- **Setup and self-update** — two-step setup with a Connect an agent screen. The helper checks this repository's releases; when you click Update, it downloads `OrigamiLive.exe`, checks it against `OrigamiLive.exe.sha256` and replaces itself.
+- **A stdio entry** — `OrigamiLive mcp` lets a client that only starts a command connect; it starts the service if it does not run.
+
 ## v0.2.8 — what's new
 - **One Allow per file** — `open_deck` consent remembers one approval per file for the armed session, so the banner does not repeat on later calls. A deny stays retryable, and disarm revokes every approval.
 - **Board MCP surface** — carries the 0.5.23 Board tools: `autoParent`, `instanceRootId`, `board_group`, `board_ungroup`, `board_icon_import`, and the `events/*` methods (subscriptions, callback verification and signed webhook delivery).

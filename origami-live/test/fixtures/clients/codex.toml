@@ -1,0 +1,12 @@
+# my codex settings
+model = "o3"
+approval_policy = "on-request"
+
+# about the github server
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_TOKEN = "x" }
+
+[profiles.fast]
+model = "gpt-5"

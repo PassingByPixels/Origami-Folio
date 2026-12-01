@@ -1,0 +1,8 @@
+{
+  "editor.fontSize": 14,
+  "mcpServers": {
+    "server-name": {
+      "url": "http://localhost:3000/mcp"
+    }
+  }
+}

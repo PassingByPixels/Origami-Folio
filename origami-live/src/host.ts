@@ -1,74 +1,60 @@
-/* Origami Live — the native-messaging host (one-click "Go Live").
+/* Origami Live — the entry point. It picks one of five modes from how it was launched:
 
-   An MV3 extension can't open a listening socket, so the Studio's Go Live talks to
-   this small helper over Chrome native messaging (length-prefixed JSON on stdio).
-   The Studio hands over the deck BYTES (an FSA handle never exposes the OS path, so
-   we can't be told a path) — the host writes them to a temp file and serves that
-   folder with `--live`, returning the http URL. On every save the Studio sends the
-   new bytes; the host overwrites the temp file, its watcher fires, the served page
-   rebuilds. One install, then Go Live is one click.
+     OrigamiLive service   the detached local service (MCP port, workspace, link)
+     OrigamiLive mcp       a stdio MCP shim that starts the service and forwards JSON-RPC
+     OrigamiLive stop      ask the service to exit
+     OrigamiLive status    print /health
+     (Chrome launch)       a one-shot native-messaging launcher for {cmd:'ensure'}, or the
+                           unchanged Go Live host for serve/update/shareLan/stop
+     (double-click)        self-install
 
-   Protocol (each message is uint32-LE length + UTF-8 JSON):
-     -> { cmd: 'ping' }                 <- { ok, version }
-     -> { cmd: 'serve', name, html }    <- { ok, url }   (idempotent: re-serves the bytes)
-     -> { cmd: 'update', html }         <- { ok }        (rebuild the live page)
-     -> { cmd: 'stop' }                 <- { ok }
-*/
-import { mkdtemp, writeFile, rm, mkdir, readFile, stat, realpath } from 'node:fs/promises';
-import { writeFileSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+   Go Live keeps its native-messaging behaviour in this ticket: it still serves the handed-over
+   deck bytes over loopback from its own process. */
+import { mkdtemp, writeFile, rm, stat } from 'node:fs/promises';
+import { existsSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { tmpdir, homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import * as path from 'node:path';
 import type { Server } from 'node:http';
-import { serveHttp, parseScope, describeScope, setSharpLoader, type HttpServeHandle, type AuthorBridge, type WriteScope, type ConsentGrants } from 'origami-mcp';
+import { setSharpLoader } from 'origami-mcp';
 import { createDeckServer, listenLoopback, listenLan, lanAddress, type DeckServer } from './server.js';
 import { WELCOME_HTML } from './welcome-html.js';
 import { seaSharpLoader } from './sea-sharp.js';
+import { HOST_VERSION } from './version.js';
+import { HOST_NAME, nativeManifest, resolveExtensionIds } from './manifest.js';
+import { createAuthorSession } from './author.js';
+import { runServiceCli, stopServiceCli, statusServiceCli, readServiceRecord } from './service.js';
+import { ensureServiceRunning } from './launcher.js';
+import { runStdioShim } from './stdio-shim.js';
+import { installLayout, installLive, uninstallLive, startInstalledService, type HostPlatform } from './install.js';
+import { addClient, setupStatus, undoClient, type ClientContext, type ClientId } from './clients.js';
+import { loadConfig, saveConfig } from './workspace.js';
+import { runSelfReplace } from './update.js';
 
-/* 0.2.0 ships the tokenless MCP port (Origin/Host guard instead of a bearer token), so the
-   arm reply and live.json no longer carry a token. An older helper still REQUIRES a token and
-   would fail with the new extension, which is why the extension's REQUIRED_HELPER moves to
-   0.2.0 with it. The arm flow itself is otherwise unchanged (temp working dir, live.json,
-   loopback 8765). 0.2.2 adds Go Live serving the deck's REAL folder (a local video beside
-   the deck then resolves over http), so the extension's REQUIRED_HELPER moves to 0.2.2.
-   0.2.3 accepts the 2025-11-25 MCP handshake so standard SDK clients and Claude Code can
-   connect; REQUIRED_HELPER moves to 0.2.3 with it. 0.2.6 packages the helper from the current
-   MCP source, so the port serves the Board tools (board_fold_create, board_add_nodes,
-   board_render and the rest of the family), not only the deck tools. 0.2.7 rebuilds from the
-   0.5.23 source: the Board tools carry autoParent, instanceRootId, board_group, board_ungroup
-   and board_icon_import, and the port serves the events/* methods. 0.2.8 adds the open_deck
-   consent fix: one Allow covers later calls on the same file for the armed session. */
-export const HOST_VERSION = '0.2.8';
-
-/** How long open_deck waits for the user to ANSWER a consent prompt before giving up (deny).
-    This is not a grant expiry: an approved file stays granted until disarm. */
-const CONFIRM_TIMEOUT_MS = 120_000;
+export { HOST_VERSION };
+export { createAuthorSession };
+export { HOST_NAME, nativeManifest, resolveExtensionIds };
 
 interface LiveState {
   server: DeckServer;
-  /** The folder the loopback server serves: the deck's real folder, or a temp dir. */
   rootDir: string;
-  /** The temp dir this session owns and must delete on stop; null when serving the user's folder. */
   ownedDir: string | null;
   url: string;
   deckName: string;
-  /** The live deck bytes. Served as the index; never written into the user's folder. */
   indexHtml: string;
   lan?: { server: Server; url: string; token: string; dir: string };
 }
 
-/** Keep the served file name deck-like and path-safe (it's attacker-influenced text). */
 function safeName(name: string): string {
   const base = path.basename(String(name || 'deck.origami.html')).replace(/[^A-Za-z0-9._-]/g, '_');
   return /\.html?$/i.test(base) ? base : base + '.origami.html';
 }
 
-/** The live session: one server over the deck's real folder (or a temp dir), reused across updates. */
+/** The Go Live session: one server over the deck's real folder (or a temp dir). */
 export function createLiveSession() {
   let state: LiveState | null = null;
 
-  /** True when `dir` exists and is a directory. */
   async function isDir(dir: string): Promise<boolean> {
     try {
       return (await stat(dir)).isDirectory();
@@ -77,9 +63,6 @@ export function createLiveSession() {
     }
   }
 
-  /** Update the served deck. Temp mode rewrites the temp file (its watcher reloads the page);
-      real-folder mode keeps the bytes in memory and pushes the reload directly. Either way the
-      user's folder is never written to. */
   async function applyUpdate(html: string): Promise<void> {
     if (!state) return;
     state.indexHtml = html;
@@ -92,9 +75,6 @@ export function createLiveSession() {
     get url() {
       return state?.url ?? null;
     },
-    /** Serve the deck. With a known real `dir`, the server's root IS that folder so a sibling
-        media file resolves by relative path; the deck's own bytes still come from `html`. Without
-        a `dir` (unsaved/relay deck) the deck is written to a temp dir, as before. */
     async serve(name: string, html: string, dir?: string): Promise<string> {
       if (state) {
         await applyUpdate(html);
@@ -114,25 +94,27 @@ export function createLiveSession() {
       const server = createDeckServer({
         root: rootDir,
         indexFile: deckName,
-        // real folder: serve the in-memory deck (a getter, so `update` takes effect); temp: read the file
         indexHtml: realDir ? () => state!.indexHtml : undefined,
         live: true,
       });
-      // assign state before listening: the getter above reads it on every request
       state = { server, rootDir, ownedDir, url: '', deckName, indexHtml: html };
-      const port = await listenLoopback(server, 8787);
-      state.url = `http://127.0.0.1:${port}/`;
+      try {
+        const port = await listenLoopback(server, 8787);
+        state.url = `http://127.0.0.1:${port}/`;
+      } catch (e) {
+        // a failed start must leave no stray temp folder behind
+        state = null;
+        if (ownedDir) await rm(ownedDir, { recursive: true, force: true }).catch(() => {});
+        throw e;
+      }
       return state.url;
     },
     update: applyUpdate,
-    /** Also serve the deck on the LAN. The LAN server gets its OWN temp dir holding only the
-        deck — the deck's real folder must never be exposed to the network. Token-gated, and
-        view-only: the only write path is `update` over stdio, never HTTP. */
     async shareLan(): Promise<{ url: string; token: string } | null> {
-      if (!state) return null; // nothing live to share yet
-      if (state.lan) return { url: state.lan.url, token: state.lan.token }; // idempotent
+      if (!state) return null;
+      if (state.lan) return { url: state.lan.url, token: state.lan.token };
       const addr = lanAddress();
-      if (!addr) return null; // no non-loopback network found
+      if (!addr) return null;
       const token = randomBytes(16).toString('base64url');
       const dir = await mkdtemp(path.join(tmpdir(), 'origami-lan-'));
       await writeFile(path.join(dir, state.deckName), state.indexHtml, 'utf8');
@@ -158,252 +140,12 @@ export function createLiveSession() {
         await rm(lan.dir, { recursive: true, force: true });
       }
       await new Promise<void>((r) => server.close(() => r()));
-      if (ownedDir) await rm(ownedDir, { recursive: true, force: true }); // only a temp dir we made
+      if (ownedDir) await rm(ownedDir, { recursive: true, force: true });
     },
   };
 }
 
-/* ---------- the armed authoring session (the MCP "port") ----------
-   When the browser addon ARMS, the host opens a loopback MCP /mcp port over a
-   working dir it owns (serveHttp from @origami/mcp), writes the url to
-   ~/.origami/live.json for the agent to read, and watches the dir. Whenever the
-   agent's create_deck / save_deck writes a deck there, the host pushes the bytes
-   to the armed extension over the native port (relay-update) — the Studio adopts
-   them live. The agent never touches the browser; arming is the consent. */
-
-/** The discovery file the external agent reads for the loopback URL. */
-function liveConfigPath(): string {
-  return path.join(homedir(), '.origami', 'live.json');
-}
-
-/** The file types an image-folder grant covers (add_asset's own list). */
-const IMAGE_FILE_RE = /\.(png|jpe?g|webp|gif|avif|svg)$/i;
-
-interface ArmState {
-  http: HttpServeHandle;
-  dir: string;
-  watcher?: FSWatcher;
-}
-
-/** Manages the armed MCP port + the working-dir watch → relay-update push. `push`
-    frames a message onto the native port (host → extension). Separate from the
-    Go-Live session so arming and Go-Live are independent. `opts` are injectable for
-    tests (real arming uses the defaults: the fixed port + ~/.origami/live.json). */
-export function createAuthorSession(
-  push: (msg: unknown) => void,
-  opts: { configPath?: string; port?: number } = {}
-) {
-  const configPath = opts.configPath ?? liveConfigPath();
-  // fixed loopback port so a static MCP client config (a URL in a config file) keeps
-  // working across arms — the URL is the whole connection now (tokenless).
-  const port = opts.port ?? 8765;
-  let state: ArmState | null = null;
-  let debounce: NodeJS.Timeout | undefined;
-  // open_deck consent round-trips: requestId → the resolver waiting on the browser's answer.
-  const pendingConfirms = new Map<string, (approved: boolean) => void>();
-  // open_deck approvals: exact files the user allowed, for this armed session only (cleared on
-  // disarm). Shared with the MCP port so a later request can edit an approved file without a
-  // second prompt; the port's own store reads the same set.
-  const consentGrants: ConsentGrants = new Set<string>();
-  // per-approved-file watchers, so a save_deck to a real file re-pushes it to the relay tab.
-  const openWatchers = new Map<string, FSWatcher>();
-  // per-file debounce timers (a single shared timer would let one file's save cancel another's push).
-  const openDebounce = new Map<string, NodeJS.Timeout>();
-
-  // add_asset image-read consent: folders the user approved for IMAGE reads, for this armed
-  // session only (cleared on disarm = revoked). Exact folder, no subfolders, image types only.
-  // Not a deck sandbox grant — the MCP store never sees it.
-  const imageFolders = new Set<string>();
-  const pendingImageFolders = new Map<string, Promise<boolean>>(); // coalesce parallel asks
-  const folderKey = (dir: string): string => (process.platform === 'win32' ? dir.toLowerCase() : dir);
-  // The author's task scope (t-u6cons), set from the Studio's AI panel. Every MCP write reads it
-  // (DeckStore.edit + the whole-file tools). Ends with the armed session, like the grants.
-  let scope: WriteScope | null = null;
-
-  /** Read a deck file and push its bytes to the relay tab (host → extension over the native port). */
-  async function pushFile(absFile: string): Promise<void> {
-    if (!state) return;
-    try {
-      const html = await readFile(absFile, 'utf8');
-      push({ type: 'relay-update', name: path.basename(absFile), html });
-    } catch {
-      /* file mid-write (atomic rename in flight) — the next watch event re-reads */
-    }
-  }
-  const pushDeck = (file: string): Promise<void> =>
-    state ? pushFile(path.join(state.dir, file)) : Promise.resolve();
-
-  /** The host hook open_deck uses: ask the browser to approve a real file, then mirror it live.
-      requestOpen is the consent gate; onOpened starts the watch-and-push once approved. */
-  const bridge: AuthorBridge = {
-    requestOpen(absPath: string): Promise<boolean> {
-      // one Allow covers this exact file for the armed session: a repeat open_deck on a file
-      // the user already approved must not raise a second banner. The grant is cleared on
-      // disarm, so turning the AI connection off revokes it.
-      const abs = path.normalize(absPath);
-      if (consentGrants.has(abs)) return Promise.resolve(true);
-      // one consent prompt at a time — the relay tab shows a single banner, so a second
-      // concurrent open_deck would clobber the first. Reject it clearly instead of hanging.
-      if (pendingConfirms.size > 0) {
-        return Promise.reject(
-          new Error('another file is awaiting your approval in the browser — answer that prompt first, then retry')
-        );
-      }
-      return new Promise<boolean>((resolve) => {
-        const requestId = randomBytes(8).toString('hex');
-        let settled = false;
-        const finish = (approved: boolean): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          pendingConfirms.delete(requestId);
-          if (approved && state) consentGrants.add(abs); // disarmed meanwhile -> no grant
-          resolve(approved);
-        };
-        const timer = setTimeout(() => finish(false), CONFIRM_TIMEOUT_MS); // no answer → deny (safe-fail)
-        pendingConfirms.set(requestId, finish);
-        push({ type: 'relay-confirm', kind: 'open', path: absPath, requestId });
-      });
-    },
-    async requestImageRead(absFile: string): Promise<boolean> {
-      if (!IMAGE_FILE_RE.test(absFile)) return false; // the grant covers images only
-      // Resolve links BEFORE the folder test: a symlink/junction inside an approved folder that
-      // points elsewhere must be judged by where it really lives. A file that does not exist
-      // yet cannot be a link, so the lexical path stands (and the read will fail on its own).
-      let real = path.resolve(absFile);
-      try {
-        real = await realpath(real);
-      } catch {
-        /* missing file: keep the resolved lexical path */
-      }
-      const dir = path.dirname(real);
-      const key = folderKey(dir);
-      if (imageFolders.has(key)) return true;
-      const waiting = pendingImageFolders.get(key); // parallel add_asset calls share ONE prompt
-      if (waiting) return waiting;
-      const ask = new Promise<boolean>((resolve) => {
-        if (pendingConfirms.size > 0) {
-          resolve(false); // a different prompt is on screen; deny rather than stack banners
-          return;
-        }
-        const requestId = randomBytes(8).toString('hex');
-        let settled = false;
-        const finish = (approved: boolean): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          pendingConfirms.delete(requestId);
-          if (approved && state) imageFolders.add(key); // disarmed meanwhile -> no grant
-          resolve(approved);
-        };
-        const timer = setTimeout(() => finish(false), CONFIRM_TIMEOUT_MS);
-        pendingConfirms.set(requestId, finish);
-        push({ type: 'relay-confirm', kind: 'read-images', path: dir, requestId });
-      }).finally(() => pendingImageFolders.delete(key));
-      pendingImageFolders.set(key, ask);
-      return ask;
-    },
-    onOpened(absPath: string): void {
-      // show it in the relay tab right away, then watch its dir (filtered to this file's name)
-      // so each save_deck write re-pushes — the same live path create_deck rides.
-      void pushFile(absPath);
-      if (openWatchers.has(absPath)) return;
-      try {
-        const dir = path.dirname(absPath);
-        const base = path.basename(absPath);
-        const w = watch(dir, { persistent: false }, (_event, fname) => {
-          if (fname && path.basename(String(fname)) !== base) return; // ignore sibling files
-          clearTimeout(openDebounce.get(absPath)); // per-file timer: one file's save never cancels another's
-          openDebounce.set(
-            absPath,
-            setTimeout(() => {
-              openDebounce.delete(absPath);
-              void pushFile(absPath);
-            }, 120) // absorb the atomic-rename burst
-          );
-        });
-        openWatchers.set(absPath, w);
-      } catch {
-        /* fs.watch unsupported here — still editable, just no live re-push on save */
-      }
-    },
-  };
-
-  return {
-    get armed(): boolean {
-      return state !== null;
-    },
-    info(): { url: string; dir: string } | null {
-      return state ? { url: state.http.url, dir: state.dir } : null;
-    },
-    async arm(): Promise<{ url: string; dir: string }> {
-      if (state) return { url: state.http.url, dir: state.dir };
-      const dir = await mkdtemp(path.join(tmpdir(), 'origami-author-'));
-      const http = await serveHttp([dir], { port, scope: () => scope, grants: consentGrants }, bridge);
-      state = { dir, http };
-      await mkdir(path.dirname(configPath), { recursive: true });
-      await writeFile(
-        configPath,
-        JSON.stringify({ url: http.url, workingDir: dir, pid: process.pid }, null, 2),
-        'utf8'
-      );
-      try {
-        state.watcher = watch(dir, { persistent: false }, (_event, fname) => {
-          const name = fname ? String(fname) : '';
-          if (!/\.origami\.html$/i.test(name)) return;
-          clearTimeout(debounce);
-          debounce = setTimeout(() => void pushDeck(name), 120); // absorb the atomic-rename burst
-        });
-      } catch {
-        /* fs.watch unsupported here — the agent still authors; just no live push */
-      }
-      return { url: http.url, dir };
-    },
-    /** Set (or clear, with null) the task scope. A malformed scope is refused, never widened:
-        the previous scope stays in force and the caller gets an error. */
-    setScope(raw: unknown): { ok: true; scope: string | null } | { ok: false; error: string } {
-      if (raw === null || raw === undefined) {
-        scope = null;
-        return { ok: true, scope: null };
-      }
-      const parsed = parseScope(raw);
-      if (!parsed) return { ok: false, error: 'invalid task scope — not applied' };
-      scope = parsed;
-      return { ok: true, scope: describeScope(parsed) };
-    },
-    get scope(): WriteScope | null {
-      return scope;
-    },
-    /** Revoke every remembered image-folder approval now (the armed session stays up). */
-    revokeImageReads(): void {
-      imageFolders.clear();
-    },
-    /** Route the browser's answer to an open_deck consent prompt back to the waiting tool. */
-    resolveConfirm(requestId: string, approved: boolean): void {
-      pendingConfirms.get(requestId)?.(approved);
-    },
-    async disarm(): Promise<void> {
-      if (!state) return;
-      const s = state;
-      state = null;
-      clearTimeout(debounce);
-      for (const t of openDebounce.values()) clearTimeout(t);
-      openDebounce.clear();
-      for (const w of openWatchers.values()) w.close();
-      openWatchers.clear();
-      for (const finish of pendingConfirms.values()) finish(false); // any pending open → deny
-      consentGrants.clear(); // open_deck approvals end with the armed session
-      imageFolders.clear(); // image-read approvals end with the armed session
-      scope = null; // so does the task scope
-      pendingConfirms.clear();
-      s.watcher?.close();
-      await s.http.close();
-      await rm(configPath, { force: true }).catch(() => {});
-    },
-  };
-}
-
-type Msg = { cmd?: string; name?: string; html?: string; dir?: string; requestId?: string; approved?: boolean; scope?: unknown };
+type Msg = { cmd?: string; name?: string; html?: string; dir?: string; requestId?: string; approved?: boolean; scope?: unknown; client?: string; path?: string };
 
 export async function handleMessage(
   session: ReturnType<typeof createLiveSession>,
@@ -442,38 +184,42 @@ function writeMessage(msg: unknown): void {
   process.stdout.write(body);
 }
 
-function runHost(): void {
+/** Read exactly one length-prefixed message, leaving any extra bytes for the Go Live loop. */
+function readFirstFrame(): Promise<{ msg: Msg | null; rest: Buffer }> {
+  return new Promise((resolve) => {
+    let acc = Buffer.alloc(0);
+    let settled = false;
+    const finish = (msg: Msg | null, rest: Buffer): void => {
+      if (settled) return;
+      settled = true;
+      process.stdin.off('data', onData);
+      resolve({ msg, rest });
+    };
+    const onData = (chunk: Buffer): void => {
+      acc = Buffer.concat([acc, chunk]);
+      if (acc.length < 4) return;
+      const len = acc.readUInt32LE(0);
+      if (acc.length < 4 + len) return;
+      let msg: Msg | null = null;
+      try {
+        msg = JSON.parse(acc.subarray(4, 4 + len).toString('utf8')) as Msg;
+      } catch {
+        msg = null;
+      }
+      finish(msg, acc.subarray(4 + len));
+    };
+    process.stdin.on('data', onData);
+    process.stdin.on('end', () => finish(null, acc));
+  });
+}
+
+/** The unchanged Go Live host: serves the Studio's handed-over bytes over loopback. */
+function runGoLiveHost(first: { msg: Msg | null; rest: Buffer }): void {
   const session = createLiveSession();
-  // The exe cannot import sharp from its bundle; it unpacks its embedded copy on first use.
   const sharpLoader = seaSharpLoader();
   if (sharpLoader) setSharpLoader(sharpLoader);
-  // ORIGAMI_LIVE_PORT moves the MCP port off 8765 (tests run a built exe beside an installed one).
-  const envPort = process.env.ORIGAMI_LIVE_PORT;
-  const author = createAuthorSession(writeMessage, envPort ? { port: Number(envPort) } : {});
-  let acc = Buffer.alloc(0);
+  let acc = first.rest;
   let draining = false;
-
-  /** arm/disarm/arm-status drive the authoring port; everything else is Go-Live. */
-  async function dispatch(msg: Msg): Promise<Record<string, unknown>> {
-    switch (msg.cmd) {
-      case 'arm':
-        // include the helper version so the extension can nudge an old (e.g. 0.1.2, no open_deck) helper to update
-        return { ok: true, version: HOST_VERSION, ...(await author.arm()) };
-      case 'disarm':
-        await author.disarm();
-        return { ok: true };
-      case 'arm-status':
-        return { ok: true, armed: author.armed, ...(author.info() ?? {}) };
-      case 'set-scope':
-        // tagged so the extension never mistakes this reply for an arm reply (or an arm error)
-        return { type: 'scope-ack', ...author.setScope(msg.scope) };
-      case 'relay-confirm-reply':
-        author.resolveConfirm(String(msg.requestId ?? ''), msg.approved === true);
-        return { ok: true };
-      default:
-        return handleMessage(session, msg);
-    }
-  }
 
   const drain = async (): Promise<void> => {
     if (draining) return;
@@ -486,7 +232,7 @@ function runHost(): void {
         acc = acc.subarray(4 + len);
         let reply: Record<string, unknown>;
         try {
-          reply = await dispatch(JSON.parse(json));
+          reply = await handleMessage(session, JSON.parse(json) as Msg);
         } catch (e) {
           reply = { ok: false, error: (e as Error).message };
         }
@@ -497,101 +243,219 @@ function runHost(): void {
     }
   };
 
+  const start = async (): Promise<void> => {
+    if (first.msg) {
+      try {
+        writeMessage(await handleMessage(session, first.msg));
+      } catch (e) {
+        writeMessage({ ok: false, error: (e as Error).message });
+      }
+    }
+    await drain();
+  };
+  void start();
+
   process.stdin.on('data', (chunk: Buffer) => {
     acc = Buffer.concat([acc, chunk]);
     void drain();
   });
-  // Chrome closed the port (tab/extension gone): disarm + tear the server down and exit.
-  process.stdin.on('end', () => void Promise.all([author.disarm(), session.stop()]).then(() => process.exit(0)));
+  // Chrome closed the port: tear the Go Live server down and exit.
+  process.stdin.on('end', () => void session.stop().then(() => process.exit(0)));
 }
 
-/* ---------- self-install (the packaged exe is its own installer) ----------
-   Double-clicked, the .exe registers itself: it writes the native-messaging
-   manifest next to itself (pointing at itself) + the HKCU registry keys that
-   Chrome/Brave/Edge read. Launched again by Chrome (native messaging), it's the
-   host. One file, one double-click — no npm/PowerShell/Node needed by the user. */
-
-const HOST_NAME = 'com.origami.live';
-/* THE EXTENSIONS THIS HOST ACCEPTS MESSAGES FROM — BOTH OF THEM, BY DEFAULT.
-   There are two legitimate ids for the same add-on. The unpacked dev build's is PINNED by the
-   manifest `key` (packages/extension/static/manifest.json), so it is stable; the Chrome Web Store
-   assigns its OWN at first publish, because the packaged zip deliberately strips that key.
-   Registering only the dev id — which is what shipped through v0.1.4 — meant Chrome refused the
-   native-messaging connect for every WEB STORE install: the caller's origin simply was not on the
-   list, so "Go Live" failed for everyone who did not build the add-on themselves. The override
-   below existed, but a user has no way to know they need it. So both ship.
-   Still overridable for a custom build: set ORIGAMI_EXTENSION_ID, or drop ids in
-   `extension-id.txt` next to the exe (comma- or whitespace-separated), then re-run it to
-   re-register. An override REPLACES this pair rather than adding to it. */
-const STORE_EXTENSION_ID = 'flhbdfakcooaomfaehhgenmmnlglhehk';
-const DEV_EXTENSION_ID = 'oghflmdefaljpkmdeeijbjbhofadhkli';
-const DEFAULT_EXTENSION_IDS = [STORE_EXTENSION_ID, DEV_EXTENSION_ID];
-
-const parseIds = (raw: string): string[] => raw.split(/[,\s]+/).filter((id) => id.length > 0);
-
-export function resolveExtensionIds(exeDir: string, env = process.env.ORIGAMI_EXTENSION_ID): string[] {
-  const fromEnv = parseIds(env ?? '');
-  if (fromEnv.length) return fromEnv;
-  try {
-    const fromSidecar = parseIds(readFileSync(path.join(exeDir, 'extension-id.txt'), 'utf8'));
-    if (fromSidecar.length) return fromSidecar;
-  } catch {
-    /* no sidecar — ship the pinned pair */
+/** Native messaging: a one-shot launcher for `ensure`/`arm`, otherwise the Go Live host. */
+async function runNativeHost(): Promise<void> {
+  const first = await readFirstFrame();
+  const cmd = first.msg?.cmd;
+  if (cmd && SETUP_COMMANDS.has(cmd)) {
+    const reply = await handleSetup(first.msg ?? {}).catch((e: unknown) => ({ ok: false, error: String((e as Error)?.message ?? e) }));
+    writeMessage(reply);
+    process.exit(0);
   }
-  return DEFAULT_EXTENSION_IDS;
+  if (cmd === 'ensure') {
+    const r = await ensureServiceRunning();
+    writeMessage(r.ok ? { ok: true, port: r.port, token: r.token, version: r.version } : { ok: false, error: r.error });
+    process.exit(0);
+  }
+  if (cmd === 'arm') {
+    // An old extension still asks for `arm`; name the fix rather than let it fail obscurely.
+    writeMessage({ ok: false, error: 'update the Origami Folio extension' });
+    process.exit(0);
+  }
+  runGoLiveHost(first);
 }
 
-/** The native-messaging manifest Chrome reads, as an object — separated from the write so the
-    allow-list can be asserted without touching the disk or the registry. */
-export function nativeManifest(exe: string, ids: string[]): Record<string, unknown> {
-  return {
-    name: HOST_NAME,
-    description: 'Origami Live - serves the current deck on localhost so it plays like a real web page',
-    path: exe,
-    type: 'stdio',
-    allowed_origins: ids.map((id) => `chrome-extension://${id}/`),
-  };
-}
-const REG_BASES = [
-  'HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts',
-  'HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts',
-  'HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts',
-  'HKCU\\Software\\Chromium\\NativeMessagingHosts',
-];
+/* ---------- setup: install, uninstall, client configs ---------- */
 
-function selfInstall(): void {
-  const exe = process.execPath; // the OrigamiLive.exe the user double-clicked
-  const manifestPath = path.join(path.dirname(exe), `${HOST_NAME}.json`);
-  const ids = resolveExtensionIds(path.dirname(exe));
-  writeFileSync(manifestPath, JSON.stringify(nativeManifest(exe, ids), null, 2), 'utf8');
-  for (const base of REG_BASES) {
-    try {
-      execFileSync('reg', ['add', `${base}\\${HOST_NAME}`, '/ve', '/t', 'REG_SZ', '/d', manifestPath, '/f'], {
-        stdio: 'ignore',
+const hostPlatform = (): HostPlatform =>
+  process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux';
+
+const hostHome = (): string => process.env.HOME || process.env.USERPROFILE || homedir();
+
+function openWelcome(file: string): void {
+  try {
+    if (process.platform === 'win32') execFileSync('cmd', ['/c', 'start', '', file], { stdio: 'ignore' });
+    else if (process.platform === 'darwin') execFileSync('open', [file], { stdio: 'ignore' });
+    else execFileSync('xdg-open', [file], { stdio: 'ignore' });
+  } catch {
+    /* no default browser — the stdout line below is the fallback */
+  }
+}
+
+async function selfInstall(): Promise<void> {
+  const layout = installLayout(hostPlatform(), process.env);
+  const result = await installLive({
+    platform: hostPlatform(),
+    env: process.env,
+    sourceExe: process.execPath,
+    extensionIds: resolveExtensionIds(path.dirname(process.execPath)),
+    startService: startInstalledService,
+    // The old service locks the exe it runs from; ask it to stop so a replace can land.
+    stopService: stopServiceCli,
+    onInstalled: (installed) => {
+      try {
+        const welcomePath = path.join(installed.dir, 'welcome.html');
+        writeFileSync(welcomePath, WELCOME_HTML, 'utf8');
+        openWelcome(welcomePath);
+      } catch {
+        /* the stdout line below is the fallback */
+      }
+    },
+  });
+  if (!result.ok) {
+    process.stdout.write(`Origami Live could not install: ${result.error ?? 'unknown error'}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write(`Origami Live is installed at ${result.exe}.\nReturn to your browser and connect an agent.\n`);
+}
+
+async function runUninstall(): Promise<void> {
+  const result = await uninstallLive({ platform: hostPlatform(), env: process.env, stopService: stopServiceCli });
+  process.stdout.write(
+    `Origami Live is uninstalled.${result.removed.length > 0 ? ` Removed ${result.removed.length} item(s).` : ''} Your decks and settings in ~/.origami are kept.\n`
+  );
+}
+
+async function runSelfReplaceMode(installed: string | undefined, oldPid: number): Promise<void> {
+  if (!installed) {
+    process.stderr.write('self-replace needs the installed path.\n');
+    process.exitCode = 1;
+    return;
+  }
+  const result = await runSelfReplace(installed, Number.isFinite(oldPid) && oldPid > 0 ? oldPid : undefined, {
+    start: startInstalledService,
+  });
+  if (!result.ok) process.stderr.write(`Origami Live update failed: ${result.error ?? 'unknown error'}\n`);
+}
+
+const SETUP_COMMANDS = new Set(['setup-status', 'add-client', 'undo-client', 'pick-workspace', 'open-folder']);
+
+/** Open a folder in the OS file manager (the panel's workspace path is clickable). */
+function openFolderInOS(folder: string): void {
+  if (process.platform === 'win32') execFileSync('explorer', [folder], { stdio: 'ignore' });
+  else if (process.platform === 'darwin') execFileSync('open', [folder], { stdio: 'ignore' });
+  else execFileSync('xdg-open', [folder], { stdio: 'ignore' });
+}
+
+/** A folder picker in the OS's own dialog. Returns null when the user cancels or none exists. */
+function pickFolder(): string | null {
+  try {
+    if (process.platform === 'win32') {
+      const script =
+        'Add-Type -AssemblyName System.Windows.Forms; ' +
+        '$d = New-Object System.Windows.Forms.FolderBrowserDialog; ' +
+        '$d.Description = "Choose where Origami Folio saves agent-made decks"; ' +
+        'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }';
+      const out = execFileSync('powershell', ['-NoProfile', '-STA', '-Command', script], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
       });
-    } catch {
-      /* that browser isn't installed here — skip it */
+      return out.trim() || null;
+    }
+    if (process.platform === 'darwin') {
+      const out = execFileSync(
+        'osascript',
+        ['-e', 'POSIX path of (choose folder with prompt "Choose where Origami Folio saves agent-made decks")'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      return out.trim() || null;
+    }
+    const out = execFileSync(
+      'zenity',
+      ['--file-selection', '--directory', '--title=Choose where Origami Folio saves agent-made decks'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    return out.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The one-shot messages the ⚡ panel sends: read setup state, write a client config, undo it,
+    change the workspace. */
+async function handleSetup(msg: Msg): Promise<Record<string, unknown>> {
+  const platform = hostPlatform();
+  const layout = installLayout(platform, process.env);
+  const config = await loadConfig();
+  const ctx: ClientContext = {
+    home: hostHome(),
+    platform,
+    env: process.env,
+    exe: layout.exe,
+    url: `http://127.0.0.1:${readServiceRecord()?.port ?? 8765}/mcp`,
+  };
+  if (msg.cmd === 'setup-status') {
+    return { ok: true, ...setupStatus({ ctx, installed: existsSync(layout.exe), workspace: config.workspace }) };
+  }
+  if (msg.cmd === 'add-client') {
+    const r = addClient(String(msg.client ?? '') as ClientId, { ctx });
+    return {
+      ok: r.ok,
+      ...(r.path ? { path: r.path } : {}),
+      ...(r.unchanged ? { unchanged: true } : {}),
+      ...(r.error ? { error: r.error } : {}),
+    };
+  }
+  if (msg.cmd === 'undo-client') {
+    const r = undoClient(String(msg.client ?? '') as ClientId);
+    return { ok: r.ok, ...(r.path ? { path: r.path } : {}), ...(r.error ? { error: r.error } : {}) };
+  }
+  if (msg.cmd === 'pick-workspace') {
+    const chosen = pickFolder();
+    if (!chosen) return { ok: false, error: 'No folder was chosen.' };
+    const next = await saveConfig({ workspace: chosen });
+    return { ok: true, workspace: next.workspace };
+  }
+  if (msg.cmd === 'open-folder') {
+    const folder = String(msg.path ?? '');
+    if (!folder) return { ok: false, error: 'No folder.' };
+    try {
+      openFolderInOS(folder);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: String((e as Error)?.message ?? e) };
     }
   }
-  // Drop the branded welcome page beside the exe and open it — this IS the
-  // "installer UI": an offline, Origami-styled page explaining what Live unlocks,
-  // the security model, and the one-time Windows warning. Best-effort.
-  try {
-    const welcomePath = path.join(path.dirname(exe), 'welcome.html');
-    writeFileSync(welcomePath, WELCOME_HTML, 'utf8');
-    execFileSync('cmd', ['/c', 'start', '', welcomePath], { stdio: 'ignore' });
-  } catch {
-    /* no default browser, or the write failed — the stdout line below is the fallback */
-  }
-  process.stdout.write('Origami Live is installed.\nReturn to your browser and press "Go Live".\n');
+  return { ok: false, error: `unknown cmd "${String(msg.cmd)}"` };
 }
 
-/* Entrypoint. Chrome launches us with a chrome-extension:// origin arg -> be the
-   host. Run as the dev host.cjs -> host too. A double-clicked packaged exe (no such
-   arg, execPath is not node) -> self-install. Imported by a test (execPath is node,
-   no extension arg) -> do nothing. */
+/* Entrypoint. A packaged exe double-clicked (no arg, not node) self-installs; Chrome's launch
+   (a chrome-extension:// argument) is the native host; the dev host.cjs is the native host; an
+   explicit service/mcp/stop/status/uninstall/self-replace argument picks that mode. */
+// In a Node SEA the runtime puts the executable path in argv[1] as the "script"; drop that
+// (and the dev host.cjs path) so `OrigamiLive.exe service|mcp|stop|status` is read correctly.
+const rawArgs = process.argv.slice(1).filter((a) => a !== process.execPath && !/[\\/]host\.[cm]?js$/i.test(a));
+const mode = rawArgs[0];
 const calledByChrome = process.argv.some((a) => a.startsWith('chrome-extension://'));
 const devHost = /host\.[cm]?js$/.test(process.argv[1] ?? '');
 const isPackagedExe = !/[\\/]node(\.exe)?$/i.test(process.execPath);
-if (calledByChrome || devHost) runHost();
-else if (isPackagedExe) selfInstall();
+
+if (mode === 'service') void runServiceCli();
+else if (mode === 'mcp') void runStdioShim(rawArgs.slice(1));
+else if (mode === 'stop') void stopServiceCli();
+else if (mode === 'status') void statusServiceCli();
+else if (mode === 'uninstall') void runUninstall();
+else if (mode === 'self-replace') void runSelfReplaceMode(rawArgs[1], Number(rawArgs[2]));
+else if (calledByChrome || devHost) void runNativeHost();
+else if (isPackagedExe) void selfInstall();

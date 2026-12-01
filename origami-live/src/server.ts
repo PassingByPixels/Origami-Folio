@@ -128,6 +128,28 @@ export interface DeckServer extends Server {
   reload(): void;
 }
 
+/** One debounce timer per path: two decks saved inside the window must both fire. */
+export function perFileDebounce(trigger: (key: string) => void, delayMs = 120) {
+  const timers = new Map<string, NodeJS.Timeout>();
+  return {
+    poke(key: string): void {
+      const prev = timers.get(key);
+      if (prev) clearTimeout(prev);
+      timers.set(
+        key,
+        setTimeout(() => {
+          timers.delete(key);
+          trigger(key);
+        }, delayMs)
+      );
+    },
+    clear(): void {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    },
+  };
+}
+
 export function createDeckServer(opts: ServeOptions): DeckServer {
   const root = path.resolve(opts.root);
   const clients = new Set<ServerResponse>();
@@ -289,15 +311,16 @@ export function createDeckServer(opts: ServeOptions): DeckServer {
       for (const res of clients) res.write('data: changed\n\n');
     };
     server.reload = broadcast; // indexHtml mode has no watched file, so the host drives the reload
-    let debounce: NodeJS.Timeout | undefined;
+    // One timer per path: two decks saved within the debounce window must not share a timer and
+    // drop one update. A null filename (some platforms) falls back to one folder-wide timer.
+    const debounce = perFileDebounce(() => broadcast(), 120);
     let watcher: FSWatcher | undefined;
     try {
       // watch the FOLDER, not the file: the MCP/Studio save via atomic rename,
       // which replaces the file and breaks a file-scoped watch. Debounce absorbs
       // the rename's burst of events.
-      watcher = watch(root, { persistent: false }, () => {
-        clearTimeout(debounce);
-        debounce = setTimeout(broadcast, 120);
+      watcher = watch(root, { persistent: false }, (_event, filename) => {
+        debounce.poke(filename ? String(filename) : '*');
       });
     } catch {
       /* fs.watch unsupported here — live degrades to plain serving */
@@ -307,7 +330,7 @@ export function createDeckServer(opts: ServeOptions): DeckServer {
     }, 25000);
     if (typeof heartbeat.unref === 'function') heartbeat.unref();
     server.on('close', () => {
-      clearTimeout(debounce);
+      debounce.clear();
       clearInterval(heartbeat);
       watcher?.close();
       for (const res of clients) res.end();

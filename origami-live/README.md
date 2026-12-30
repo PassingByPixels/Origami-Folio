@@ -29,12 +29,21 @@ client that you configured can write to a deck open in a tab, open and change an
 Origami deck file (`.origami.html`) on the machine, and read any image file it
 names. Origami Live off and Pause stop every write.
 
-The helper makes **one kind of outbound request**: at start and once every 24 hours
+Since 0.3.3 an MCP client can send a short **script** that calls several deck tools
+in one step (the tool `execute`). The helper runs the script in a separate process
+that has no file access and cannot start other programs; it reaches a deck only
+through the same tools. The helper also keeps a note of the deck files that were
+written on this computer, so Origami Folio can open a file from somebody else
+locked.
+
+The helper makes **one kind of outbound request on its own**: at start and once every 24 hours
 it asks GitHub for the latest release of this repository, with a generic
 `User-Agent: origami-live` and no personal data. It downloads a new version only
 when you click Update, and checks the file against the release's `.sha256` asset
 before it replaces itself. `{ "updateCheck": false }` in
-`~/.origami/live/config.json` turns the check off.
+`~/.origami/live/config.json` turns the check off. There is one other request, and only if you set it up: when
+the environment of the helper names your own Databricks host and token, the tool
+`refresh_sources` asks that host for the numbers of a ledger when your agent calls it.
 
 ## Source-available (proprietary)
 
@@ -56,6 +65,8 @@ read the source — not from blind faith.
 - **`src/host.ts`** — the entry point of the exe: the native-messaging host the
   browser extension talks to, and the `service`, `mcp`, `stop`, `status`,
   `uninstall` and `self-replace` modes.
+- **`src/entry.ts`** — how the exe reads its command line: which word starts which
+  mode. It runs nothing itself.
 - **`src/service.ts`** — the Origami Live service: the loopback MCP port behind
   the Origin/Host guard described above, the workspace, and the link to the
   browser. `src/launcher.ts` starts it. The MCP server itself is `origami-mcp`.
@@ -89,8 +100,9 @@ read the source — not from blind faith.
 ## What it does NOT do
 
 - No telemetry, no analytics, no accounts, no uploads — read `src/server.ts`,
-  `src/service.ts` and `src/update.ts` to confirm. The release check described
-  above is the only outbound request.
+  `src/service.ts` and `src/update.ts` to confirm. The release check and the
+  data source that you set up yourself, both described above, are the only outbound
+  requests.
 - Go Live doesn't serve the rest of your files — only the deck you chose to go
   live with and the media files (video and images) in its folder; any other path
   answers 404.

@@ -285,4 +285,22 @@ describe('origami-serve token gate (LAN share)', () => {
       expect((await fetch(`${tBase}/${TOKEN}/${DECKFILE}`, { method })).status).toBe(405);
     }
   });
+
+  // t-h7bd93: a new Stage in the open deck runs at once when the person's own agent wrote it. A guest of the live
+  // page must have no way to write one, so nothing that a guest sends can count as that agent.
+  it('a guest cannot put a Stage in the deck: not with a request, not with a WebSocket', async () => {
+    const stage = '<figure class="o-stagefig" data-odata="stage"></figure>';
+    const url = `${tBase}/${TOKEN}/${DECKFILE}`;
+    const before = await (await fetch(url)).text();
+    for (const method of ['POST', 'PUT', 'PATCH']) expect((await fetch(url, { method, body: before.replace('hello deck', stage) })).status).toBe(405);
+    for (const to of [url, `${tBase}/${TOKEN}/__live`, `${tBase}/link`]) {
+      const opened = await new Promise<boolean>((done) => {
+        const ws = new WebSocket(to.replace('http', 'ws'));
+        ws.onopen = () => { ws.send(JSON.stringify({ t: 'deck-write', html: stage })); done(true); };
+        ws.onerror = () => done(false);
+      });
+      expect(opened, to).toBe(false);
+    }
+    expect(await (await fetch(url)).text()).toBe(before);
+  });
 });

@@ -4,8 +4,11 @@ import { homedir } from 'node:os';
 import * as path from 'node:path';
 
 export function origamiHome(): string {
-  const override = process.env.ORIGAMI_HOME;
-  return override && override.length > 0 ? override : path.join(homedir(), '.origami');
+  const real = path.join(homedir(), '.origami');
+  const home = process.env.ORIGAMI_HOME || real;
+  // t-jmlzm3: as in mcp/src/home.ts, which this small file does not load
+  if (process.env.ORIGAMI_TEST_RUN && path.resolve(home) === real) throw new Error(`a test run may not use the real Origami folder ${real}: set ORIGAMI_HOME to a temp folder`);
+  return home;
 }
 
 /** The Origami Live service state directory: service.json, link-token, config.json, grants.json. */

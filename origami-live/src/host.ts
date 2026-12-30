@@ -4,6 +4,7 @@
      OrigamiLive mcp       a stdio MCP shim that starts the service and forwards JSON-RPC
      OrigamiLive stop      ask the service to exit
      OrigamiLive status    print /health
+     OrigamiLive --version | --help   print and exit (any other unknown argument is named and ignored)
      (Chrome launch)       a one-shot native-messaging launcher for {cmd:'ensure'}, or the
                            unchanged Go Live host for serve/update/shareLan/stop
      (double-click)        self-install
@@ -17,7 +18,7 @@ import { homedir, tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import * as path from 'node:path';
 import type { Server } from 'node:http';
-import { setSharpLoader } from 'origami-mcp';
+import { runScriptWorker, setSharpLoader } from 'origami-mcp';
 import { createDeckServer, listenLoopback, listenLan, lanAddress, type DeckServer } from './server.js';
 import { WELCOME_HTML } from './welcome-html.js';
 import { seaSharpLoader } from './sea-sharp.js';
@@ -31,6 +32,7 @@ import { installLayout, installLive, uninstallLive, startInstalledService, type 
 import { addClient, setupStatus, undoClient, type ClientContext, type ClientId } from './clients.js';
 import { loadConfig, saveConfig } from './workspace.js';
 import { runSelfReplace } from './update.js';
+import { decideEntry, entryOutput } from './entry.js';
 
 export { HOST_VERSION };
 export { createAuthorSession };
@@ -43,6 +45,7 @@ interface LiveState {
   url: string;
   deckName: string;
   indexHtml: string;
+  csp?: string;
   lan?: { server: Server; url: string; token: string; dir: string };
 }
 
@@ -63,9 +66,10 @@ export function createLiveSession() {
     }
   }
 
-  async function applyUpdate(html: string): Promise<void> {
+  async function applyUpdate(html: string, csp?: string): Promise<void> {
     if (!state) return;
     state.indexHtml = html;
+    state.csp = csp;
     if (state.ownedDir) await writeFile(path.join(state.rootDir, state.deckName), html, 'utf8');
     else state.server.reload();
     if (state.lan) await writeFile(path.join(state.lan.dir, state.deckName), html, 'utf8');
@@ -75,9 +79,9 @@ export function createLiveSession() {
     get url() {
       return state?.url ?? null;
     },
-    async serve(name: string, html: string, dir?: string): Promise<string> {
+    async serve(name: string, html: string, dir?: string, csp?: string): Promise<string> {
       if (state) {
-        await applyUpdate(html);
+        await applyUpdate(html, csp);
         return state.url;
       }
       const deckName = safeName(name);
@@ -95,9 +99,10 @@ export function createLiveSession() {
         root: rootDir,
         indexFile: deckName,
         indexHtml: realDir ? () => state!.indexHtml : undefined,
+        csp: () => state?.csp,
         live: true,
       });
-      state = { server, rootDir, ownedDir, url: '', deckName, indexHtml: html };
+      state = { server, rootDir, ownedDir, url: '', deckName, indexHtml: html, csp };
       try {
         const port = await listenLoopback(server, 8787);
         state.url = `http://127.0.0.1:${port}/`;
@@ -118,7 +123,7 @@ export function createLiveSession() {
       const token = randomBytes(16).toString('base64url');
       const dir = await mkdtemp(path.join(tmpdir(), 'origami-lan-'));
       await writeFile(path.join(dir, state.deckName), state.indexHtml, 'utf8');
-      const server = createDeckServer({ root: dir, indexFile: state.deckName, live: true, token });
+      const server = createDeckServer({ root: dir, indexFile: state.deckName, csp: () => state?.csp, live: true, token });
       const port = await listenLan(server, 8788);
       const url = `http://${addr}:${port}/${token}/`;
       state.lan = { server, url, token, dir };
@@ -145,7 +150,7 @@ export function createLiveSession() {
   };
 }
 
-type Msg = { cmd?: string; name?: string; html?: string; dir?: string; requestId?: string; approved?: boolean; scope?: unknown; client?: string; path?: string };
+type Msg = { cmd?: string; name?: string; html?: string; dir?: string; csp?: string; requestId?: string; approved?: boolean; scope?: unknown; client?: string; path?: string };
 
 export async function handleMessage(
   session: ReturnType<typeof createLiveSession>,
@@ -155,9 +160,9 @@ export async function handleMessage(
     case 'ping':
       return { ok: true, version: HOST_VERSION };
     case 'serve':
-      return { ok: true, url: await session.serve(msg.name ?? 'deck.origami.html', msg.html ?? '', msg.dir) };
+      return { ok: true, url: await session.serve(msg.name ?? 'deck.origami.html', msg.html ?? '', msg.dir, msg.csp) };
     case 'update':
-      await session.update(msg.html ?? '');
+      await session.update(msg.html ?? '', msg.csp);
       return { ok: true };
     case 'shareLan': {
       const r = await session.shareLan();
@@ -440,22 +445,23 @@ async function handleSetup(msg: Msg): Promise<Record<string, unknown>> {
   return { ok: false, error: `unknown cmd "${String(msg.cmd)}"` };
 }
 
-/* Entrypoint. A packaged exe double-clicked (no arg, not node) self-installs; Chrome's launch
-   (a chrome-extension:// argument) is the native host; the dev host.cjs is the native host; an
-   explicit service/mcp/stop/status/uninstall/self-replace argument picks that mode. */
-// In a Node SEA the runtime puts the executable path in argv[1] as the "script"; drop that
-// (and the dev host.cjs path) so `OrigamiLive.exe service|mcp|stop|status` is read correctly.
-const rawArgs = process.argv.slice(1).filter((a) => a !== process.execPath && !/[\\/]host\.[cm]?js$/i.test(a));
-const mode = rawArgs[0];
-const calledByChrome = process.argv.some((a) => a.startsWith('chrome-extension://'));
-const devHost = /host\.[cm]?js$/.test(process.argv[1] ?? '');
-const isPackagedExe = !/[\\/]node(\.exe)?$/i.test(process.execPath);
-
-if (mode === 'service') void runServiceCli();
-else if (mode === 'mcp') void runStdioShim(rawArgs.slice(1));
-else if (mode === 'stop') void stopServiceCli();
-else if (mode === 'status') void statusServiceCli();
-else if (mode === 'uninstall') void runUninstall();
-else if (mode === 'self-replace') void runSelfReplaceMode(rawArgs[1], Number(rawArgs[2]));
-else if (calledByChrome || devHost) void runNativeHost();
-else if (isPackagedExe) void selfInstall();
+/* Entrypoint. entry.ts reads the command line (pure, tested); this runs the action it names.
+   A packaged exe double-clicked (no argument) self-installs; Chrome's launch (a chrome-extension://
+   argument) is the native host; the dev host.cjs is the native host; an explicit
+   service/mcp/stop/status/uninstall/self-replace argument picks that mode; --version and --help
+   print and exit; any other argument is named and ignored. */
+const entry = decideEntry(process.argv, process.execPath);
+const printed = entryOutput(entry);
+if (printed) {
+  if (printed.stdout) process.stdout.write(printed.stdout);
+  if (printed.stderr) process.stderr.write(printed.stderr);
+  process.exitCode = printed.code;
+} else if (entry.action === 'service') void runServiceCli();
+else if (entry.action === 'mcp') void runStdioShim(entry.args);
+else if (entry.action === 'script-worker') runScriptWorker();
+else if (entry.action === 'stop') void stopServiceCli();
+else if (entry.action === 'status') void statusServiceCli();
+else if (entry.action === 'uninstall') void runUninstall();
+else if (entry.action === 'self-replace') void runSelfReplaceMode(entry.installed, entry.oldPid);
+else if (entry.action === 'native-host') void runNativeHost();
+else if (entry.action === 'install') void selfInstall();

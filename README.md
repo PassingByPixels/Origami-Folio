@@ -38,7 +38,7 @@ Every tool was shaped by the era that made it, and PowerPoint is a product of th
 | 🤖 **AI-editable** | It's just HTML — any assistant can read and rewrite a fold, then fold it back. |
 | 🎨 **Studio authoring** | Insert blocks, theme it, drive the AI fold-editor, export. |
 | 📤 **Export** | PDF, PowerPoint (image-perfect slides) and Word (document folds). |
-| 🔒 **Private by default** | No telemetry, no account; an `.origami.html` makes zero network requests. |
+| 🔒 **Private by default** | No telemetry, no account; in Origami Folio, a file from someone else opens locked and loads nothing from the internet until you press Unlock. |
 
 ## Install
 
@@ -71,7 +71,7 @@ A small local companion that adds **Go Live** (serve a deck over a local link), 
 
 ## Privacy & security
 
-Origami is offline-first. No account, no telemetry, no analytics. An `.origami.html` makes **zero network requests** on its own. OrigamiLive serves only on your own machine or network, and only when you ask it to.
+Origami is offline-first. No account, no telemetry, no analytics. An `.origami.html` loads something from the internet only when its author put it there (a picture with a web address, an embed, or a page with its own code). In Origami Folio, a file from someone else opens locked: nothing loads until you press Unlock. OrigamiLive serves only on your own machine or network, and only when you ask it to.
 
 ## FAQ
 

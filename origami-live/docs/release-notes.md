@@ -6,6 +6,26 @@ Paste this into the GitHub Release that ships `OrigamiLive.exe`. Fill every
 
 ---
 
+## v0.3.3 — what's new
+v0.3.2 was not published on its own: this release carries it too.
+- **Three tools instead of a long list** — an agent gets `search`, `execute` and `look`, with a guide for each kind of fold. The full list is at `http://127.0.0.1:8765/mcp/all`, or with `OrigamiLive mcp --surface tools`. An AI program with permission rules for single tool names asks you again.
+- **Stage, Model and Circuit** — an agent can make and change the three new kinds of fold, and sees a picture of the result.
+- **Templates** — `create_deck` can start from a template.
+- **Older Folio stays safe** — a deck with a Stage, a Model or a Circuit is not written for a Folio that is too old to show it. The agent is told which version you need.
+- **Files from other people** — the helper tells Folio if a file was made on this computer. A file from somebody else opens locked, also when Go Live serves it: nothing loads from the internet until you press Unlock.
+- **The right tab** — an answer from one browser tab no longer counts for another one.
+- **Requires** — Origami Folio 0.7.0 needs Origami Live 0.3.3. An older helper shows the update nudge.
+
+## v0.3.2 — what's new
+The helper now has 133 tools (0.3.1 had 126).
+- **New tools** — `read_fold_html` and `replace_in_fold` read and change the HTML of a free fold. `record_build` records how a document is built, in the editor's timelapse. `board_comments_list`, `board_comment_add`, `board_comment_reply` and `board_comment_resolve` read and write whiteboard comment threads, and the agent signs as an agent.
+- **Changed tools** — `ledger_format` also sets a ledger's KPI cards, table style and conditional formats, and keeps the editor's key order. `board_add_nodes` places an image in one call and draws a smooth path through points with `through`.
+- **Clearer refusals** — a refusal about an unknown chunk, deck, proposal, node or asset id names the tool that lists them.
+- **Stricter writes** — an asset value is used as a URL only when it is a `data:image` URI, and one check for inert SVG serves the agent tools and the editor.
+- **A stale link does not block a good one** — when one browser link is out of date, a link that is current still carries live work. `list_open_decks` and `status` mark a deck that is on the out-of-date link with `outOfDate: true`.
+- **`--version` and `--help`** — `OrigamiLive.exe --version` and `--help` print and exit. An argument the helper does not know is named and ignored. Before, it ran the install flow and replaced the installed helper. Run it with no argument to install.
+- **Requires** — Origami Folio 0.6.20 needs Origami Live 0.3.2. An older helper shows the update nudge.
+
 ## v0.3.1 — what's new
 This is the first public release since v0.2.8. It also carries the work of 0.3.0, which was not published on its own.
 - **No Allow step for agents** — with Origami Live on, a configured MCP client acts at once: the first write to a deck open in a tab lands, `open_deck` opens a file anywhere on the machine, and `add_asset` reads any image path it is given. The consent bar, the badge `!` and the Access list are gone. The cost: a configured agent can open and change any Origami deck file (`.origami.html`) and read any image file it names, without a click. Origami Live off and Pause still stop every write.

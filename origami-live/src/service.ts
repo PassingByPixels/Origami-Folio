@@ -15,9 +15,10 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { ActivityLog, CLIENT_ACTIVE_MS, atomicWrite, describeScope, loadIconLibrary, recentDecks, setSharpLoader, type LiveTransport, type StatusSource } from 'origami-mcp';
+import { ActivityLog, CLIENT_ACTIVE_MS, atomicWrite, describeScope, isMadeHere, isMadeHereNamed, loadIconLibrary, noteWrite, recentDecks, setSharpLoader, type LiveTransport, type StatusSource } from 'origami-mcp';
 import { createAuthorSession } from './author.js';
 import { HOST_VERSION } from './version.js';
 import { resolveExtensionIds } from './manifest.js';
@@ -271,6 +272,7 @@ export async function startService(opts: ServiceOptions = {}): Promise<ServiceHa
   const live: LiveTransport = {
     connected: () => hub?.hasLink() ?? false,
     limited: () => hub?.limited() ?? false,
+    format: () => hub?.format(),
     sessions: () => hub?.sessions() ?? [],
     sessionByPath: (absPath) => hub?.sessionByPath(absPath),
     request: (sessionId, frame, timeoutMs) =>
@@ -293,7 +295,9 @@ export async function startService(opts: ServiceOptions = {}): Promise<ServiceHa
     if (!inside && !fileGrants.has(path.normalize(abs))) {
       return { ok: false, error: `"${abs}" is outside the served folder and open_deck did not open it` };
     }
+    const was = await readFile(abs, 'utf8').catch(() => null);
     await atomicWrite(abs, text);
+    if (was !== null) await noteWrite(abs, was, text); // t-h7bd93: a deck made here stays one after the tab's save
     return { ok: true };
   };
 
@@ -362,7 +366,7 @@ export async function startService(opts: ServiceOptions = {}): Promise<ServiceHa
       void shutdown('stop');
       return true;
     }
-    if (pathname === '/mcp') {
+    if (pathname === '/mcp' || pathname.startsWith('/mcp/')) {
       lastMcpAt = Date.now();
       mcpInFlight += 1;
       let counted = true;
@@ -392,7 +396,7 @@ export async function startService(opts: ServiceOptions = {}): Promise<ServiceHa
     browser: () => ({
       linked: hub?.hasLink() ?? false,
       clients: hub?.clients() ?? [],
-      ...(hub?.limited() ? { note: hub.limitedMessage() } : {}),
+      ...(hub?.limited() && !hub.hasHealthyLink() ? { note: hub.limitedMessage() } : {}),
     }),
     access: () => {
       const scope = author?.scope;
@@ -402,14 +406,14 @@ export async function startService(opts: ServiceOptions = {}): Promise<ServiceHa
       };
     },
     render: () => ({
-      // a limited link cannot render: it carries only status/update messages
-      available: (hub?.hasLink() ?? false) && !(hub?.limited() ?? false),
+      // a limited link cannot render: it carries only status/update messages. A healthy link beside it can.
+      available: hub?.hasHealthyLink() ?? false,
       ...(hub?.clientLabel() ? { browser: hub.clientLabel()! } : {}),
     }),
     recentDecks: (limit) => recentDecks([config.workspace], limit),
     tellUser: () => {
       if (author?.workspaceNote) return author.workspaceNote;
-      if (hub?.limited()) return hub.limitedMessage();
+      if (hub?.limited() && !hub.hasHealthyLink()) return hub.limitedMessage();
       if (activity.paused) return 'The user paused agent edits in Origami. Ask them to resume.';
       if (hub?.optedOut()) return 'Origami Live is paused: turn it back on in the Origami panel.';
       if (!(hub?.hasLink() ?? false)) return 'Open Origami Folio in your browser so I can show the deck live.';
@@ -506,6 +510,7 @@ export async function startService(opts: ServiceOptions = {}): Promise<ServiceHa
     onSessionOpen: (session) => log.log(`live session ${session.sessionId} opened: ${session.fileName}`),
     onSessionClose: (sessionId) => log.log(`live session ${sessionId} closed`),
     onFileWrite,
+    onMadeHere: (q) => (q.path ? isMadeHere(q.path, q.sha256) : isMadeHereNamed(q.name, q.sha256)),
     // M4: pause and a fresh hello make the service speak to the panel.
     onPause: (on) => {
       activity.setPaused(on);

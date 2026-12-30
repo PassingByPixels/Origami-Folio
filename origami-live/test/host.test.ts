@@ -162,6 +162,20 @@ describe('Origami Live host — serving the deck’s real folder', () => {
     expect(await readFile(path.join(d, 'demo.origami.html'), 'utf8')).toBe('DISK BYTES — must never be served');
   });
 
+  it('a deck that may not reach the internet has its policy as a header, in the folder flavour, the temp flavour and after an update', async () => {
+    for (const dir of [undefined, await realFolder()]) {
+      session = createLiveSession();
+      const { url } = (await handleMessage(session, { cmd: 'serve', name: 'demo.origami.html', html: DECK, dir, csp: "default-src 'self'" })) as { url: string };
+      const page = async () => fetch(`${url}demo.origami.html`);
+      const first = await page();
+      expect(first.headers.get('content-security-policy')).toBe("default-src 'self'");
+      expect(await first.text()).not.toContain('default-src');
+      await handleMessage(session, { cmd: 'update', html: DECK }); // the person unlocked it
+      expect((await page()).headers.get('content-security-policy')).toBeNull();
+      await session.stop();
+    }
+  });
+
   it('stop leaves the real folder intact (it only removes a temp dir it made)', async () => {
     session = createLiveSession();
     const d = await realFolder();

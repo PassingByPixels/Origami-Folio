@@ -4,6 +4,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer as createNetServer } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, writeFile, rm, copyFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -166,7 +167,7 @@ interface LinkClient {
 async function connectLink(
   port: number,
   token: string,
-  opts: { origin?: string | null; protocol?: number; hello?: boolean } = {}
+  opts: { origin?: string | null; protocol?: number; hello?: boolean; format?: number } = {}
 ): Promise<LinkClient> {
   const client = await wsConnect(port, { origin: opts.origin === undefined ? ORIGIN : opts.origin });
   if (opts.hello !== false) {
@@ -177,6 +178,7 @@ async function connectLink(
         client: 'extension',
         appVersion: '0.6.2',
         linkProtocol: opts.protocol ?? 1,
+        ...(opts.format ? { format: opts.format } : {}),
         instance: Math.random().toString(36).slice(2),
       })
     );
@@ -493,6 +495,32 @@ describe('Origami Live link', () => {
     link.close();
   });
 
+  it('t-qgzwxb: with one limited link and one healthy link, status says render is available and gives no update sentence', async () => {
+    const home = await makeHome();
+    const port = await freePort();
+    const svc = await startService(home, port);
+    const token = await tokenOf(home);
+    const old = await connectLink(svc.port, token, { protocol: 2 });
+    await old.waitFrame((f) => f.t === 'limited', 3000);
+    // only the old link: render unavailable and the update sentence (the existing rule)
+    const alone = await callJson(svc.port, 'status');
+    expect(alone.render.available).toBe(false);
+    expect(alone.tellUser).toMatch(/update origami live/i);
+    const healthy = await connectLink(svc.port, token);
+    await healthy.waitFrame((f) => f.t === 'hello-reply', 3000);
+    const both = await callJson(svc.port, 'status');
+    expect(both.render.available).toBe(true);
+    expect(both.browser.note).toBeUndefined();
+    expect(both.tellUser ?? '').not.toMatch(/update/i);
+    // the healthy link goes away: the old link alone is limited again
+    healthy.close();
+    await new Promise((r) => setTimeout(r, 400));
+    const after = await callJson(svc.port, 'status');
+    expect(after.render.available).toBe(false);
+    expect(after.tellUser).toMatch(/update origami live/i);
+    old.close();
+  }, 30_000);
+
   it('fragmentation: a split hello is reassembled and accepted', async () => {
     const home = await makeHome();
     let port = await freePort();
@@ -678,7 +706,10 @@ describe('Origami Live stdio shim', () => {
     shim.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
     const list = await waitLine((m) => m.id === 2);
     expect(Array.isArray(list.result.tools)).toBe(true);
-    expect(list.result.tools.length).toBeGreaterThan(10);
+    expect(list.result.tools.map((t: { name: string }) => t.name)).toEqual(['search', 'execute', 'look']);
+    // a host that knows a tool of the full set calls it by name
+    shim.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_decks', arguments: {} } })}\n`);
+    expect((await waitLine((m) => m.id === 3)).result.isError).toBeFalsy();
 
     const live = await waitServiceLive(home);
     const h = await health(live.port);
@@ -776,6 +807,62 @@ describe('M2 live sessions', () => {
     expect(row?.open).toBe(true);
     stop();
   }, 20_000);
+
+  it('t-qgzwxb: one limited link does not block a healthy link; a ref to the limited deck is refused', async () => {
+    const home = await makeHome();
+    const port = await freePort();
+    const svc = await startService(home, port);
+    const token = await tokenOf(home);
+    const healthy = await connectLink(svc.port, token);
+    const old = await connectLink(svc.port, token, { protocol: 2 }); // limited: only status/update frames flow
+    await old.waitFrame((f) => f.t === 'limited', 3000);
+    const goodDeck = String((await callJson(svc.port, 'create_deck', { title: 'Healthy', open: false })).created);
+    const oldDeck = String((await callJson(svc.port, 'create_deck', { title: 'Old', open: false })).created);
+    const stop = serveTab(healthy, { deckText: await readFile(goodDeck, 'utf8'), rev: 0, staleOnRead: false });
+    await openSession(healthy, { sessionId: 'good-1', path: goodDeck, manifestId: 'd-good', title: 'Healthy' });
+    await openSession(old, { sessionId: 'old-1', path: oldDeck, manifestId: 'd-old', title: 'Old' });
+    await new Promise((r) => setTimeout(r, 200));
+
+    const byOpen = await callJson(svc.port, 'list_chunks', { deck: 'open:good-1' });
+    expect(byOpen.error, JSON.stringify(byOpen)).toBeUndefined();
+    const byPath = await callJson(svc.port, 'set_title', { deck: goodDeck, title: 'Edited on the healthy link' });
+    expect(byPath.where).toBe('live');
+
+    const refusedOpen = await callJson(svc.port, 'list_chunks', { deck: 'open:old-1' });
+    const refusedPath = await callJson(svc.port, 'list_chunks', { deck: oldDeck });
+    expect(String(refusedOpen.error?.message)).toMatch(/Origami Live is out of date/);
+    expect(String(refusedPath.error?.message)).toMatch(/Origami Live is out of date/);
+    expect(old.frames.filter((f) => f.t === 'deck-read')).toHaveLength(0);
+    const listed = await callJson(svc.port, 'list_open_decks');
+    expect(listed.decks.find((d: { deck: string }) => d.deck === 'open:old-1').outOfDate).toBe(true);
+    expect(Object.keys(listed.decks.find((d: { deck: string }) => d.deck === 'open:good-1'))).not.toContain('outOfDate');
+    stop();
+    healthy.close();
+    old.close();
+  }, 30_000);
+
+  it('t-t173ar: a Stage goes to the tab of a Folio that reads it, and is refused for the tab of an older one', async () => {
+    const home = await makeHome();
+    const svc = await startService(home, await freePort());
+    const token = await tokenOf(home);
+    for (const [name, format] of [['Older', undefined], ['Today', 2]] as const) {
+      const link = await connectLink(svc.port, token, { format });
+      const deck = String((await callJson(svc.port, 'create_deck', { title: name, open: false })).created);
+      const state = { deckText: await readFile(deck, 'utf8'), rev: 0, staleOnRead: false };
+      const stop = serveTab(link, state);
+      await openSession(link, { sessionId: name, path: deck, manifestId: `d-${name}`, title: name });
+      await new Promise((r) => setTimeout(r, 200));
+      const id = (await callJson(svc.port, 'list_chunks', { deck })).chunks[0].id;
+      const figure = '<figure class="o-modelfig"><script type="application/json" data-odata="model">{"v":1,"source":["box 1 1 1"]}</script><div class="o-modelapp" data-model-mount></div></figure>';
+      const kind = /data-kind="([^"]*)"/.exec(state.deckText)![1];
+      const out = await callJson(svc.port, 'write_chunk', { deck, chunkId: id, html: `<template data-origami-slide="${id}" data-kind="${kind}"><div class="slide-inner">${figure}</div></template>` });
+      if (format) expect(out.where, JSON.stringify(out)).toBe('live');
+      else expect(String(out.error?.message)).toMatch(/too old to show it\. It needs 0\.7\.0/);
+      expect(state.deckText.includes('data-odata="model"')).toBe(!!format);
+      stop();
+      link.close();
+    }
+  }, 30_000);
 
   it('refuses a stale revision with the re-read hint', async () => {
     const home = await makeHome();
@@ -955,6 +1042,28 @@ describe('t-bspcjy: no Allow step between an MCP client and a deck action', () =
     link.close();
   }, 30_000);
 
+  it('t-s1197m: the answer of another tab does not end a request, also with the same number', async () => {
+    const home = await makeHome();
+    const port = await freePort();
+    const svc = await startService(home, port);
+    const token = await tokenOf(home);
+    const [a, b] = [await connectLink(svc.port, token), await connectLink(svc.port, token)];
+    const deck = String((await callJson(svc.port, 'create_deck', { title: 'Asked deck', open: false })).created);
+    await openSession(a, { sessionId: 'asked', path: deck, manifestId: 'd-asked', title: 'Asked deck' });
+    await openSession(b, { sessionId: 'not-asked', path: path.join(home, 'other.origami.html'), manifestId: 'd-other', title: 'Other deck' });
+    const read = callJson(svc.port, 'list_chunks', { deck: 'open:asked' });
+    const ask = await a.waitFrame((f) => f.t === 'deck-read');
+    b.send({ t: 'reply', id: ask.id, sessionId: 'not-asked', ok: false, error: 'the words of another tab' });
+    b.send({ t: 'ping' });
+    await b.waitFrame((f) => f.t === 'pong');
+    a.send({ t: 'reply', id: ask.id, sessionId: 'asked', ok: true, html: await readFile(deck, 'utf8'), rev: 0 });
+    const got = await read;
+    expect(got.error).toBeUndefined();
+    expect(got.chunks).toHaveLength(1);
+    a.close();
+    b.close();
+  }, 30_000);
+
   it('add_asset with an image path outside the workspace returns on the first call', async () => {
     const home = await makeHome();
     const port = await freePort();
@@ -1063,6 +1172,31 @@ describe('M4 activity, pause and approvals over the link', () => {
     stop();
   }, 25_000);
 
+  it('t-bvh3j9: opt-out followed by a bare socket destroy: the deck leaves list_open_decks and status at once', { tags: ['@speed'], timeout: 25_000 }, async () => {
+    const home = await makeHome();
+    const port = await freePort();
+    const svc = await startService(home, port);
+    const link = await connectLink(svc.port, await tokenOf(home));
+    const created = await callJson(svc.port, 'create_deck', { title: 'Off destroy', open: false });
+    const deckPath = String(created.created);
+    const state: TabState = { deckText: await readFile(deckPath, 'utf8'), rev: 0, staleOnRead: false };
+    const stop = serveTab(link, state);
+    await openSession(link, { sessionId: 'off-destroy', path: deckPath, manifestId: 'd-off-destroy', title: 'Off destroy' });
+    expect((await callJson(svc.port, 'list_open_decks')).decks).toHaveLength(1);
+    link.send({ t: 'opt-out' });
+    link.close(); // a bare socket destroy, no close frame
+    const started = Date.now();
+    for (;;) {
+      const listed = (await callJson(svc.port, 'list_open_decks')).decks.length;
+      const inStatus = (await callJson(svc.port, 'status')).decks.open.length;
+      if (listed === 0 && inStatus === 0) break;
+      if (Date.now() - started > 10_000) throw new Error('still listed after 10 s');
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(Date.now() - started).toBeLessThan(3000);
+    stop();
+  });
+
   it('t-bspcjy: an opted-out link that stays open no longer exposes its decks (Live off refuses, no write reaches the tab)', async () => {
     const home = await makeHome();
     const port = await freePort();
@@ -1106,6 +1240,38 @@ describe('M4 activity, pause and approvals over the link', () => {
     const reply2 = await link.waitFrame((f) => f.t === 'reply' && f.id === 8);
     expect(reply2.ok).toBe(false);
     expect(String(reply2.error)).toMatch(/not this session's deck/);
+    link.close();
+  }, 25_000);
+
+  it('t-h7bd93: a tab learns that a deck was made here, for its path and its bytes and for nothing else', async () => {
+    const home = await makeHome();
+    const port = await freePort();
+    const svc = await startService(home, port, { ORIGAMI_MADE_HERE: '' });
+    const link = await connectLink(svc.port, await tokenOf(home));
+    const deck = String((await callJson(svc.port, 'create_deck', { title: 'Made', open: false })).created);
+    const text = await readFile(deck, 'utf8');
+    const sha = (t: string): string => createHash('sha256').update(t, 'utf8').digest('hex');
+    const copy = path.join(path.dirname(deck), 'copy.origami.html');
+    await copyFile(deck, copy);
+    await openSession(link, { sessionId: 'made', path: deck, manifestId: 'd-made', title: 'Made' });
+    let id = 100;
+    const ask = async (q: Record<string, unknown>): Promise<unknown> => {
+      const n = id++;
+      link.send({ t: 'made-here', id: n, sessionId: 'made', ...q });
+      return (await link.waitFrame((f) => f.t === 'reply' && f.id === n)).made;
+    };
+    const name = path.basename(deck);
+    // the path as a file:// URL gives it
+    expect(await ask({ path: deck.replace(/\\/g, '/'), name, sha256: sha(text) })).toBe(true);
+    expect(await ask({ name, sha256: sha(text) }), 'a picked file: no path').toBe(true);
+    expect(await ask({ path: copy, name: path.basename(copy), sha256: sha(text) }), 'a copy').toBe(false);
+    expect(await ask({ path: deck, name, sha256: sha(`${text} `) }), 'other bytes').toBe(false);
+    expect(await ask({}), 'an empty question').toBe(false);
+    // the tab's save through the service keeps the deck proven, with the new bytes only
+    link.send({ t: 'file-write', id: 9, sessionId: 'made', path: deck, text: `${text}\n` });
+    expect((await link.waitFrame((f) => f.t === 'reply' && f.id === 9)).ok).toBe(true);
+    expect(await ask({ path: deck, name, sha256: sha(`${text}\n`) })).toBe(true);
+    expect(await ask({ path: deck, name, sha256: sha(text) })).toBe(false);
     link.close();
   }, 25_000);
 

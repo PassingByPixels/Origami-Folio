@@ -52,6 +52,7 @@ export interface LinkFrame {
   appVersion?: string;
   linkProtocol?: number;
   minHelper?: string;
+  format?: number;
   minApp?: string;
   instance?: string;
   reqId?: string;
@@ -73,6 +74,10 @@ export interface LinkSessionMeta {
   foldCount: number;
   dirty: boolean;
   activeFoldId?: string;
+  /** True when the link that holds this tab is too old (limited mode). Set by the hub, never by a frame. */
+  limited?: boolean;
+  /** The file format that the Folio of this tab reads (t-t173ar). Set by the hub. */
+  format?: number;
 }
 
 export interface LinkHubOptions {
@@ -91,6 +96,8 @@ export interface LinkHubOptions {
   onSessionClose?: (sessionId: string) => void;
   /** The tab asked the service to write a file it owns (a live-opened deck). */
   onFileWrite?: (sessionId: string, absPath: string, text: string) => Promise<{ ok: boolean; error?: string }>;
+  /** t-h7bd93: a tab asks if this computer's server wrote exactly these bytes to this deck. `path` is null for a file the person picked. */
+  onMadeHere?: (q: { path: string | null; name: string; sha256: string }) => Promise<boolean>;
   /** The panel pressed Update: download, verify and hand over to the self-replacer. */
   onHelperUpdate?: () => void;
   /** M1's port note, sent in hello-reply so the panel can say which port it is really on. */
@@ -122,8 +129,12 @@ export interface LinkHub {
   waitForSessionPath(absPath: string, timeoutMs: number): Promise<LinkSessionMeta | undefined>;
   /** The linked clients (kind + app version), for the status tool. */
   clients(): Array<{ kind: 'extension' | 'desktop'; appVersion: string }>;
-  /** True when a linked client is too old: only status/update frames flow. */
+  /** True when ANY linked client is too old: only status/update frames flow on that link. */
   limited(): boolean;
+  /** The newest file format that a linked Folio reads; undefined with no link. */
+  format(): number | undefined;
+  /** True when at least one link is connected, not opted out and NOT limited: it can carry live work. */
+  hasHealthyLink(): boolean;
   limitedMessage(): string;
   /** True when the user turned Origami Live off in a browser. */
   optedOut(): boolean;
@@ -203,6 +214,7 @@ interface Link {
   instance: string;
   client: LinkClientKind | 'unknown';
   appVersion: string;
+  format: number;
   helloTimer?: NodeJS.Timeout;
   silenceTimer?: NodeJS.Timeout;
   queue: ByteQueue;
@@ -292,8 +304,8 @@ export function createLinkHub(opts: LinkHubOptions): LinkHub {
   };
 
   const metaOf = (s: LinkSession): LinkSessionMeta => {
-    const { link: _link, lastSeen: _lastSeen, ...meta } = s;
-    return meta;
+    const { link, lastSeen: _lastSeen, ...meta } = s;
+    return { ...meta, limited: link.limited, format: link.format };
   };
 
   /** Drop this link's sessions and fail anything waiting on them. */
@@ -417,6 +429,7 @@ export function createLinkHub(opts: LinkHubOptions): LinkHub {
       link.instance = typeof frame.instance === 'string' ? frame.instance : '';
       link.client = frame.client === 'extension' || frame.client === 'desktop' ? frame.client : 'unknown';
       link.appVersion = typeof frame.appVersion === 'string' ? frame.appVersion : '';
+      link.format = typeof frame.format === 'number' ? frame.format : 1; // Folio 0.6.20 and older do not say it
       clearTimeout(link.helloTimer);
 
       // Version handshake both ways. A too-old side does not close the link: it stays up in a
@@ -522,13 +535,23 @@ export function createLinkHub(opts: LinkHubOptions): LinkHub {
         })();
         return;
       }
+      case 'made-here': {
+        const sessionId = str(frame.sessionId) ?? '';
+        const q = { path: str(frame.path) ?? null, name: str(frame.name) ?? '', sha256: str(frame.sha256) ?? '' };
+        void (async () => {
+          const made = opts.onMadeHere ? await opts.onMadeHere(q).catch(() => false) : false;
+          const s = sessions.get(sessionId);
+          if (s?.link === link) sendText(link, { t: 'reply', id: frame.id, sessionId, ok: true, made });
+        })();
+        return;
+      }
       // A reply to a request this service sent (deck-read / deck-write). Resolve the waiter;
       // an unmatched id is a reply to something else (e.g. set-scope) and is ignored.
       case 'reply': {
         const id = typeof frame.id === 'number' ? frame.id : undefined;
         if (id === undefined) return;
         const p = pending.get(id);
-        if (!p) return;
+        if (!p || (str(frame.sessionId) ?? p.sessionId) !== p.sessionId) return; // the answer of another tab (t-s1197m)
         pending.delete(id);
         clearTimeout(p.timer);
         p.resolve(frame);
@@ -673,6 +696,7 @@ export function createLinkHub(opts: LinkHubOptions): LinkHub {
       instance: '',
       client: 'unknown',
       appVersion: '',
+      format: 1,
       queue: new ByteQueue(),
       frag: null,
       fragBytes: 0,
@@ -777,8 +801,16 @@ export function createLinkHub(opts: LinkHubOptions): LinkHub {
       }
       return out;
     },
+    format(): number | undefined {
+      const all = [...links].filter((l) => l.helloed && !l.optedOut && !l.closing).map((l) => l.format);
+      return all.length ? Math.max(...all) : undefined;
+    },
     limited(): boolean {
       for (const link of links) if (link.helloed && link.limited && !link.closing) return true;
+      return false;
+    },
+    hasHealthyLink(): boolean {
+      for (const link of links) if (link.helloed && !link.limited && !link.optedOut && !link.closing) return true;
       return false;
     },
     limitedMessage(): string {

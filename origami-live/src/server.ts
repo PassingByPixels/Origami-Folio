@@ -67,6 +67,8 @@ export interface ServeOptions {
       A getter keeps serving the latest in-memory bytes after an update. When set, non-index
       requests are restricted to MEDIA_EXT. */
   indexHtml?: string | (() => string);
+  /** t-iq8vz2: the policy of a deck from somebody else, that the person did not unlock (studio-core net-wall.ts). */
+  csp?: () => string | undefined;
   /** Push file-changes to the served page over SSE (the "watch it build" channel). */
   live?: boolean;
   /** Network-share gate: when set, every request must carry this as its first path
@@ -153,6 +155,10 @@ export function perFileDebounce(trigger: (key: string) => void, delayMs = 120) {
 export function createDeckServer(opts: ServeOptions): DeckServer {
   const root = path.resolve(opts.root);
   const clients = new Set<ServerResponse>();
+  const wall = (): Record<string, string> => {
+    const csp = opts.csp?.();
+    return csp ? { 'content-security-policy': csp } : {};
+  };
 
   const server = createServer((req, res) => {
     void (async () => {
@@ -231,7 +237,7 @@ export function createDeckServer(opts: ServeOptions): DeckServer {
           }
           const indexHtml = typeof opts.indexHtml === 'function' ? opts.indexHtml() : opts.indexHtml;
           const body = Buffer.from(opts.live ? injectLive(indexHtml, prefix) : indexHtml, 'utf8');
-          res.writeHead(200, { 'content-type': htmlType, 'content-length': body.length, 'cache-control': 'no-store' });
+          res.writeHead(200, { 'content-type': htmlType, 'content-length': body.length, 'cache-control': 'no-store', ...wall() });
           res.end(body);
           return;
         }
@@ -252,7 +258,7 @@ export function createDeckServer(opts: ServeOptions): DeckServer {
             return;
           }
           const body = Buffer.from(injectLive(await readFile(target, 'utf8'), prefix), 'utf8');
-          res.writeHead(200, { 'content-type': type, 'content-length': body.length, 'cache-control': 'no-store' });
+          res.writeHead(200, { 'content-type': type, 'content-length': body.length, 'cache-control': 'no-store', ...wall() });
           res.end(body);
           return;
         }

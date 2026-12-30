@@ -14,7 +14,13 @@ export async function runStdioShim(args: string[] = []): Promise<void> {
   // M5 (t-emy797): `--toolsets board,ledger` maps to the service's query form.
   const i = args.indexOf('--toolsets');
   const spec = i !== -1 && i + 1 < args.length ? args[i + 1] : undefined;
-  const url = `http://127.0.0.1:${svc.port}/mcp${spec ? `?toolsets=${encodeURIComponent(spec)}` : ''}`;
+  // t-jfpei2: search, execute and look are the default; `--surface tools` lists every tool.
+  const surface = args.includes('--surface') ? args[args.indexOf('--surface') + 1] : undefined;
+  if (args.includes('--surface') && surface !== 'hybrid' && surface !== 'tools') {
+    process.stderr.write(`origami-live mcp: unknown surface "${surface ?? ''}". Valid: tools, hybrid\n`);
+    process.exit(1);
+  }
+  const url = `http://127.0.0.1:${svc.port}/mcp${surface ? (surface === 'tools' ? '/all' : '/hybrid') : spec ? `?toolsets=${encodeURIComponent(spec)}` : ''}`;
   let negotiated = '2025-11-25';
   let acc = '';
   let queue: Promise<void> = Promise.resolve();

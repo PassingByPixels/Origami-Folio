@@ -7,6 +7,7 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { Server } from 'node:http';
+import { isSea } from 'node:sea';
 import {
   serveHttp,
   parseScope,
@@ -138,6 +139,8 @@ export function createAuthorSession(opts: AuthorSessionOptions = {}) {
           onTool: opts.onTool,
           onInternal: opts.onInternal,
           ...(workspaceError ? { workspaceError } : {}),
+          // the packaged exe is not Node: it runs the scripts of the execute tool in its own script-worker mode
+          ...(isSea() ? { scriptHost: { command: process.execPath, entry: 'script-worker' } } : {}),
         },
         bridge
       );

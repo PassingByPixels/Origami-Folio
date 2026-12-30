@@ -130,7 +130,7 @@ async function connectLink(port: number, token: string, protocol = 1): Promise<L
       client: 'extension',
       appVersion: '0.6.2',
       linkProtocol: protocol,
-      minHelper: '0.3.1',
+      minHelper: '0.3.3',
       instance: Math.random().toString(36).slice(2),
     })
   );
@@ -430,7 +430,7 @@ describe.skipIf(!SOAK)('connection soak (SOAK=1)', () => {
     for (const t of tabs) t.stop();
   }, 30_000);
 
-  it('8. tab closed during a write: the call returns unavailable within 10 s, not a hang', async () => {
+  it('8. tab closed during a write: the call returns unavailable within 10 s, not a hang', { tags: ['@speed'], timeout: 20_000 }, async () => {
     const home = await makeHome();
     const port = await freePort();
     const svc = await startService(home, port);
@@ -453,5 +453,5 @@ describe.skipIf(!SOAK)('connection soak (SOAK=1)', () => {
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(res.error.code).toBe('unavailable');
     expect(res.error.hint).toMatch(/status/i);
-  }, 20_000);
+  });
 });
